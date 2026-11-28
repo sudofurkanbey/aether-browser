@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="aether_vault" />
+        <exclude domain="sharedpref" path="aether_vault_prefs.xml" />
+        <exclude domain="database" path="aether_browser.db" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="aether_vault" />
+        <exclude domain="sharedpref" path="aether_vault_prefs.xml" />
+        <exclude domain="database" path="aether_browser.db" />
+    </device-transfer>
+</data-extraction-rules>

@@ -4,18 +4,6 @@ import 'aether_i18n.dart';
 import 'aether_theme.dart';
 import 'aether_widgets.dart';
 
-class _SpeedDialEntry {
-  final String label;
-  final String brandId;
-  final String url;
-
-  const _SpeedDialEntry({
-    required this.label,
-    required this.brandId,
-    required this.url,
-  });
-}
-
 class AetherHomeScreen extends StatefulWidget {
   final Function(String) onOpenUrl;
   final VoidCallback onFocusSearch;
@@ -28,6 +16,9 @@ class AetherHomeScreen extends StatefulWidget {
   final List<FrequentDomainEntry> frequentDomains;
   final ValueChanged<String> onRemoveFrequentDomain;
   final VoidCallback onOpenSettings;
+  final List<Map<String, dynamic>> bookmarks;
+  final VoidCallback onAddBookmark;
+  final VoidCallback onManageBookmarks;
 
   const AetherHomeScreen({
     super.key,
@@ -42,6 +33,9 @@ class AetherHomeScreen extends StatefulWidget {
     required this.frequentDomains,
     required this.onRemoveFrequentDomain,
     required this.onOpenSettings,
+    this.bookmarks = const [],
+    required this.onAddBookmark,
+    required this.onManageBookmarks,
   });
 
   @override
@@ -128,16 +122,30 @@ class _AetherHomeScreenState extends State<AetherHomeScreen>
     return tr('Good night', 'İyi geceler');
   }
 
-  static const List<_SpeedDialEntry> _speedDials = [
-    _SpeedDialEntry(label: 'Temu', brandId: 'temu', url: 'https://www.temu.com'),
-    _SpeedDialEntry(label: 'Discord', brandId: 'discord', url: 'https://discord.com'),
-    _SpeedDialEntry(label: 'YouTube', brandId: 'youtube', url: 'https://www.youtube.com'),
-    _SpeedDialEntry(label: 'X', brandId: 'x', url: 'https://x.com'),
-    _SpeedDialEntry(label: 'Google', brandId: 'google', url: 'https://www.google.com'),
-    _SpeedDialEntry(label: 'GitHub', brandId: 'github', url: 'https://github.com'),
-    _SpeedDialEntry(label: 'Reddit', brandId: 'reddit', url: 'https://www.reddit.com'),
-    _SpeedDialEntry(label: 'Twitch', brandId: 'twitch', url: 'https://www.twitch.tv'),
-  ];
+  String? _brandIdForUrl(String url) {
+    try {
+      final host = Uri.parse(url).host.toLowerCase().replaceFirst(RegExp(r'^www\.'), '');
+      if (host == 'temu.com' || host.endsWith('.temu.com')) return 'temu';
+      if (host == 'discord.com' || host.endsWith('.discord.com')) return 'discord';
+      if (host == 'youtube.com' || host.endsWith('.youtube.com') || host == 'youtu.be') return 'youtube';
+      if (host == 'x.com' || host == 'twitter.com' || host.endsWith('.x.com')) return 'x';
+      if (host == 'google.com' || host.endsWith('.google.com')) return 'google';
+      if (host == 'github.com' || host.endsWith('.github.com')) return 'github';
+      if (host == 'reddit.com' || host.endsWith('.reddit.com')) return 'reddit';
+      if (host == 'twitch.tv' || host.endsWith('.twitch.tv')) return 'twitch';
+    } catch (_) {}
+    return null;
+  }
+
+  String _monogramLetter(String title, String url) {
+    final t = title.trim();
+    if (t.isNotEmpty) return t[0].toUpperCase();
+    try {
+      final h = Uri.parse(url).host.replaceFirst(RegExp(r'^www\.'), '');
+      if (h.isNotEmpty) return h[0].toUpperCase();
+    } catch (_) {}
+    return 'A';
+  }
 
   @override
   void initState() {
@@ -381,13 +389,54 @@ class _AetherHomeScreenState extends State<AetherHomeScreen>
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(
-                                  tr('Popular sites', 'Popüler siteler'),
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                    color: AetherColors.mutedSlateText,
-                                  ),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      tr('Popular sites', 'Popüler siteler'),
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                        color: AetherColors.mutedSlateText,
+                                      ),
+                                    ),
+                                    AetherPressable(
+                                      enableHaptics: true,
+                                      onTap: widget.onManageBookmarks,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: AetherColors.graphiteSurface,
+                                          borderRadius: BorderRadius.circular(AetherRadius.xl),
+                                          border: Border.all(
+                                            color: AetherColors.glassBorder,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Icon(
+                                              Icons.tune_rounded,
+                                              size: 13,
+                                              color: AetherColors.mutedSlateText,
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Text(
+                                              tr('Edit', 'Düzenle'),
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: AetherColors.alabasterText,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                                 const SizedBox(height: 11),
                                 GridView.builder(
@@ -401,12 +450,73 @@ class _AetherHomeScreenState extends State<AetherHomeScreen>
                                     mainAxisSpacing: 11,
                                     childAspectRatio: 0.94,
                                   ),
-                                  itemCount: _speedDials.length,
+                                  itemCount: widget.bookmarks.length + 1,
                                   itemBuilder: (context, idx) {
-                                    final item = _speedDials[idx];
+                                    if (idx == widget.bookmarks.length) {
+                                      return AetherPressable(
+                                        enableHaptics: true,
+                                        onTap: widget.onAddBookmark,
+                                        child: Container(
+                                          decoration: BoxDecoration(
+                                            color: AetherColors.graphiteSurface
+                                                .withOpacity(0.55),
+                                            borderRadius: BorderRadius.circular(
+                                                AetherRadius.md),
+                                            border: Border.all(
+                                              color: AetherColors.glassBorder,
+                                            ),
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 10,
+                                          ),
+                                          child: Column(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            children: [
+                                              Container(
+                                                width: 28,
+                                                height: 28,
+                                                decoration: BoxDecoration(
+                                                  color: AetherColors.elevatedCard,
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                  border: Border.all(
+                                                    color: AetherColors
+                                                        .hairlineStrong,
+                                                  ),
+                                                ),
+                                                child: const Icon(
+                                                  Icons.add_rounded,
+                                                  size: 18,
+                                                  color: AetherColors
+                                                      .alabasterText,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 8),
+                                              Text(
+                                                tr('Add site', 'Site ekle'),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w500,
+                                                  color: AetherColors
+                                                      .mutedSlateText,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                    final item = widget.bookmarks[idx];
+                                    final url = (item['url'] as String?) ?? '';
+                                    final title = (item['title'] as String?) ?? url;
+                                    final brandId = _brandIdForUrl(url);
                                     return AetherPressable(
                                       enableHaptics: true,
-                                      onTap: () => widget.onOpenUrl(item.url),
+                                      onTap: () => widget.onOpenUrl(url),
                                       child: Container(
                                         decoration: BoxDecoration(
                                           color: AetherColors.graphiteSurface
@@ -425,13 +535,39 @@ class _AetherHomeScreenState extends State<AetherHomeScreen>
                                           mainAxisAlignment:
                                               MainAxisAlignment.center,
                                           children: [
-                                            AetherBrandLogo(
-                                              brandId: item.brandId,
-                                              size: 27,
-                                            ),
+                                            if (brandId != null)
+                                              AetherBrandLogo(
+                                                brandId: brandId,
+                                                size: 27,
+                                              )
+                                            else
+                                              Container(
+                                                width: 28,
+                                                height: 28,
+                                                alignment: Alignment.center,
+                                                decoration: BoxDecoration(
+                                                  color:
+                                                      AetherColors.elevatedCard,
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                  border: Border.all(
+                                                    color: AetherColors
+                                                        .glassBorder,
+                                                  ),
+                                                ),
+                                                child: Text(
+                                                  _monogramLetter(title, url),
+                                                  style: const TextStyle(
+                                                    fontSize: 13.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: AetherColors
+                                                        .alabasterText,
+                                                  ),
+                                                ),
+                                              ),
                                             const SizedBox(height: 8),
                                             Text(
-                                              item.label,
+                                              title,
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
                                               style: const TextStyle(

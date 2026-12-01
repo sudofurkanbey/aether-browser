@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +22,9 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.aether.browser.core.downloader.AetherVaultManager
 import com.aether.browser.core.downloader.MediaSnifferEngine
@@ -34,7 +38,7 @@ import com.aether.browser.core.network.DohResolver
 import com.aether.browser.core.network.LocalDpiProxyServer
 import com.aether.browser.core.player.AetherLocalVideoPlayer
 import com.aether.browser.core.security.MalwareShieldEngine
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMessageCodec
@@ -48,7 +52,7 @@ import java.util.concurrent.Executors
 /**
  * FlutterActivity Bridge + Memory-Safe Multi-Tab WebView Engine.
  */
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
 
     companion object {
         const val ACTION_REQUEST_VPN = "com.aether.browser.ACTION_REQUEST_VPN"
@@ -56,6 +60,11 @@ class MainActivity : FlutterActivity() {
         private const val WEBVIEW_VIEW_TYPE = "com.aether.browser/webview"
         private const val LOCAL_PLAYER_VIEW_TYPE = "com.aether.browser/local_player"
         private const val VPN_REQUEST_CODE = 7701
+        private const val INCOGNITO_PROFILE_NAME = "aether_incognito"
+        private const val HARDENED_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+        private const val HARDENED_DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     }
 
     private lateinit var dohResolver: DohResolver
@@ -108,14 +117,22 @@ class MainActivity : FlutterActivity() {
 
     private var tabContainer: FrameLayout? = null
     private val tabWebViews = LinkedHashMap<String, WebView>(8, 0.75f, true)
+    private val isolatedIncognitoTabs = mutableSetOf<String>()
+    private val incognitoTabIds = mutableSetOf<String>()
     private val tabUrls = ConcurrentHashMap<String, String>()
     private val tabTitles = ConcurrentHashMap<String, String>()
     private val tabProgress = ConcurrentHashMap<String, Int>()
     private val tabPreviews = ConcurrentHashMap<String, String>()
     private val pendingProxyLoadTabs = ConcurrentHashMap.newKeySet<String>()
+    private val desktopModeTabs = ConcurrentHashMap.newKeySet<String>()
+    private val readerModeTabs = ConcurrentHashMap.newKeySet<String>()
     private val suggestExecutor = Executors.newFixedThreadPool(2)
     @Volatile
     private var vaultSessionUnlocked: Boolean = false
+    @Volatile
+    private var vaultBackgroundedAtMs: Long = 0L
+    @Volatile
+    private var isBiometricPromptShowing: Boolean = false
     private var activeTabId: String = "tab_init"
     private var isContainerVisible: Boolean = false
     private var methodChannel: MethodChannel? = null
@@ -130,6 +147,23 @@ class MainActivity : FlutterActivity() {
     private var lastToastEvent: Map<String, Any>? = null
 
     private fun currentWebView(): WebView? = tabWebViews[activeTabId]
+
+    private fun supportsWebViewProfiles(): Boolean = try {
+        androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.MULTI_PROFILE)
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun clearStaleIncognitoProfile() {
+        if (!supportsWebViewProfiles()) return
+        try {
+            val store = androidx.webkit.ProfileStore.getInstance()
+            if (INCOGNITO_PROFILE_NAME in store.allProfileNames) {
+                store.deleteProfile(INCOGNITO_PROFILE_NAME)
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     private val tunnelStateReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -152,6 +186,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        clearStaleIncognitoProfile()
         AetherApplicationContext.appContext = applicationContext
         isSystemVpnEnabled = AetherTunnelState.isTunnelRunning(this)
 
@@ -243,6 +278,7 @@ class MainActivity : FlutterActivity() {
         if (intent?.action == ACTION_REQUEST_VPN) {
             handleSystemVpnToggle(true)
         }
+        handleIncomingShareIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -250,6 +286,110 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         if (intent.action == ACTION_REQUEST_VPN) {
             handleSystemVpnToggle(true)
+        }
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun canUseBiometricAuth(): Boolean {
+        return try {
+            BiometricManager.from(this).canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+            ) == BiometricManager.BIOMETRIC_SUCCESS
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun checkAutoLockTimeoutOnForeground() {
+        if (!::vaultManager.isInitialized) return
+        if (!vaultManager.isPasswordEnabled()) return
+        val bgAt = vaultBackgroundedAtMs
+        vaultBackgroundedAtMs = 0L
+        if (bgAt <= 0L || !vaultSessionUnlocked) return
+        val timeoutSec = vaultManager.getAutoLockSeconds()
+        if (timeoutSec >= 0 && (System.currentTimeMillis() - bgAt) >= timeoutSec * 1000L) {
+            vaultSessionUnlocked = false
+            vaultManager.clearPreviewCache()
+        }
+    }
+
+    private fun handleIncomingShareIntent(incoming: Intent?) {
+        val intent = incoming ?: return
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val uris = LinkedHashSet<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris.add(single)
+        } else {
+            val multi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            if (multi != null) uris.addAll(multi)
+        }
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        }
+        intent.action = null
+        if (uris.isEmpty()) return
+
+        val snapshot = uris.toList()
+        suggestExecutor.execute {
+            var okCount = 0
+            var failCount = 0
+            var lastMsg = ""
+            for (u in snapshot) {
+                val (ok, msg) = vaultManager.importSharedUriToVault(u)
+                if (ok) okCount++ else failCount++
+                lastMsg = msg
+            }
+            val tr = localStore.isTurkish()
+            val title = if (okCount > 0) {
+                if (tr) "Gizli Kasa'ya Eklendi" else "Added to Private Vault"
+            } else {
+                if (tr) "Kasa Aktarımı Başarısız" else "Vault Import Failed"
+            }
+            val summary = when {
+                snapshot.size == 1 -> lastMsg
+                okCount > 0 && failCount == 0 ->
+                    if (tr) "$okCount medya şifrelenerek Gizli Kasa'ya eklendi."
+                    else "$okCount media items encrypted into Private Vault."
+                okCount > 0 ->
+                    if (tr) "$okCount eklendi, $failCount aktarılamadı."
+                    else "$okCount imported, $failCount failed."
+                else -> lastMsg.ifBlank {
+                    if (tr) "Paylaşılan medya aktarılamadı." else "Unable to import shared media."
+                }
+            }
+            lastToastEvent = mapOf(
+                "title" to title,
+                "subtitle" to summary,
+                "isWarning" to (okCount == 0)
+            )
+            runOnUiThread {
+                methodChannel?.invokeMethod(
+                    "onSharedMediaImported",
+                    mapOf(
+                        "imported" to okCount,
+                        "failed" to failCount,
+                        "title" to title,
+                        "message" to summary,
+                        "isWarning" to (okCount == 0)
+                    )
+                )
+            }
         }
     }
 
@@ -375,8 +515,11 @@ class MainActivity : FlutterActivity() {
                             "downloads" to downloadManager.getDownloadsList(),
                             "auditEvents" to malwareShield.getRecentAuditEvents(),
                             "frequentDomains" to localStore.getFrequentDomains(),
+                            "bookmarks" to localStore.getBookmarks(),
                             "vaultStatus" to vaultManager.getStatus(),
                             "isCinemaModeActive" to cinemaModeActive,
+                            "isDesktopModeActive" to desktopModeTabs.contains(activeTabId),
+                            "isReaderModeActive" to readerModeTabs.contains(activeTabId),
                             "toastEvent" to consumedToast
                         )
                     )
@@ -420,6 +563,7 @@ class MainActivity : FlutterActivity() {
                             "tabs" to tabs,
                             "activeTabIndex" to activeIdx,
                             "frequentDomains" to localStore.getFrequentDomains(),
+                            "bookmarks" to localStore.getBookmarks(),
                             "settings" to settings,
                             "vaultStatus" to vaultManager.getStatus()
                         )
@@ -458,6 +602,108 @@ class MainActivity : FlutterActivity() {
                 }
                 "getFrequentDomains" -> {
                     result.success(localStore.getFrequentDomains())
+                }
+                "getBookmarks" -> result.success(localStore.getBookmarks())
+                "saveBookmark" -> {
+                    val saved = localStore.saveBookmark(
+                        call.argument<String>("url") ?: "",
+                        call.argument<String>("title") ?: ""
+                    )
+                    result.success(mapOf("ok" to saved, "items" to localStore.getBookmarks()))
+                }
+                "removeBookmark" -> {
+                    localStore.removeBookmark(call.argument<String>("url") ?: "")
+                    result.success(localStore.getBookmarks())
+                }
+                "reorderBookmarks" -> {
+                    localStore.reorderBookmarks(call.argument<List<String>>("urls") ?: emptyList())
+                    result.success(localStore.getBookmarks())
+                }
+                "resetDefaultBookmarks" -> {
+                    localStore.resetDefaultBookmarks()
+                    result.success(localStore.getBookmarks())
+                }
+                "getReadingList" -> result.success(localStore.getReadingList())
+                "saveToReadingList" -> {
+                    val saved = localStore.saveToReadingList(
+                        call.argument<String>("url") ?: "",
+                        call.argument<String>("title") ?: ""
+                    )
+                    result.success(mapOf("ok" to saved, "items" to localStore.getReadingList()))
+                }
+                "removeFromReadingList" -> {
+                    localStore.removeFromReadingList(call.argument<String>("url") ?: "")
+                    result.success(localStore.getReadingList())
+                }
+                "findInPage" -> {
+                    val query = call.argument<String>("query") ?: ""
+                    runOnUiThread {
+                        val wv = currentWebView()
+                        if (query.isBlank()) {
+                            wv?.clearMatches()
+                        } else {
+                            wv?.findAllAsync(query)
+                        }
+                    }
+                    result.success(true)
+                }
+                "findNext" -> {
+                    val forward = call.argument<Boolean>("forward") ?: true
+                    runOnUiThread {
+                        currentWebView()?.findNext(forward)
+                    }
+                    result.success(true)
+                }
+                "clearFind" -> {
+                    runOnUiThread { currentWebView()?.clearMatches() }
+                    result.success(true)
+                }
+                "setDesktopMode" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    val tid = activeTabId
+                    if (enabled) desktopModeTabs.add(tid) else desktopModeTabs.remove(tid)
+                    runOnUiThread {
+                        currentWebView()?.let { wv ->
+                            wv.settings.userAgentString = if (enabled) HARDENED_DESKTOP_UA else HARDENED_MOBILE_UA
+                            wv.settings.useWideViewPort = enabled
+                            wv.settings.loadWithOverviewMode = enabled
+                            if (!wv.url.isNullOrBlank()) {
+                                wv.reload()
+                            }
+                        }
+                    }
+                    result.success(true)
+                }
+                "toggleReaderMode" -> {
+                    val tid = activeTabId
+                    val wv = currentWebView()
+                    val curUrl = tabUrls[tid] ?: ""
+                    if (wv == null || curUrl.isBlank()) {
+                        readerModeTabs.remove(tid)
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    val readerCss =
+                        "html.__aether_reader{background:#0A0A0B!important;color-scheme:dark!important}" +
+                        "html.__aether_reader body{max-width:740px!important;margin:0 auto!important;padding:28px 22px 110px!important;background:#0A0A0B!important;color:#F3F2EE!important;font:19px/1.78 Georgia,serif!important}" +
+                        "html.__aether_reader body *{background-color:transparent!important;color:#F3F2EE!important;font-family:Georgia,serif!important;box-shadow:none!important;border-color:#2C2C32!important}" +
+                        "html.__aether_reader h1,html.__aether_reader h2,html.__aether_reader h3{color:#F3F2EE!important;line-height:1.3!important;font-weight:700!important}" +
+                        "html.__aether_reader a{color:#3DA66E!important;text-decoration:underline!important}" +
+                        "html.__aether_reader pre,html.__aether_reader code,html.__aether_reader blockquote{background:#151518!important;border:1px solid #2C2C32!important;border-radius:10px!important;padding:10px 14px!important;color:#F3F2EE!important}" +
+                        "html.__aether_reader p,html.__aether_reader li{color:#E4E2DC!important}" +
+                        "html.__aether_reader img,html.__aether_reader video{max-width:100%!important;height:auto!important;border-radius:10px!important}" +
+                        "html.__aether_reader nav,html.__aether_reader header,html.__aether_reader footer,html.__aether_reader aside,[role=navigation],[role=banner],[role=contentinfo],[data-aether-reader-hidden]{display:none!important}" +
+                        "html.__aether_reader .__aether_reader_content{display:block!important;max-width:700px!important;margin:0 auto!important}"
+                    val quotedCss = org.json.JSONObject.quote(readerCss)
+                    val script =
+                        "(function(){var s=document.getElementById('__aether_reader_style');if(s){s.remove();document.documentElement.classList.remove('__aether_reader');document.querySelectorAll('[data-aether-reader-hidden]').forEach(function(e){e.removeAttribute('data-aether-reader-hidden')});document.querySelectorAll('.__aether_reader_content').forEach(function(e){e.classList.remove('__aether_reader_content')});return false;}var r=document.querySelector('article')||document.querySelector('[role=main]')||document.querySelector('main');if(r){r.classList.add('__aether_reader_content');for(var n=r;n&&n!==document.body;n=n.parentElement){Array.from(n.parentElement?n.parentElement.children:[]).forEach(function(sib){if(sib!==n)sib.setAttribute('data-aether-reader-hidden','')})}}s=document.createElement('style');s.id='__aether_reader_style';s.textContent=$quotedCss;(document.head||document.documentElement).appendChild(s);document.documentElement.classList.add('__aether_reader');return true;})()"
+                    runOnUiThread {
+                        wv.evaluateJavascript(script) { value ->
+                            val active = value?.trim() == "true"
+                            if (active) readerModeTabs.add(tid) else readerModeTabs.remove(tid)
+                            result.success(active)
+                        }
+                    }
                 }
                 "removeFrequentDomain" -> {
                     val host = call.argument<String>("host") ?: ""
@@ -545,8 +791,14 @@ class MainActivity : FlutterActivity() {
                 "goBack" -> {
                     forceExitCinemaUi()
                     mediaSniffer.onMainVideoCleared()
-                    if (currentWebView()?.canGoBack() == true) currentWebView()?.goBack()
-                    result.success(true)
+                    readerModeTabs.remove(activeTabId)
+                    val wv = currentWebView()
+                    if (wv?.canGoBack() == true) {
+                        wv.goBack()
+                        result.success(true)
+                    } else {
+                        result.success(false)
+                    }
                 }
                 "goForward" -> {
                     forceExitCinemaUi()
@@ -732,6 +984,18 @@ class MainActivity : FlutterActivity() {
                     if (id.isNotBlank()) downloadManager.dismissTask(id)
                     result.success(true)
                 }
+                "pauseDownload" -> {
+                    val id = call.argument<String>("id") ?: ""
+                    result.success(id.isNotBlank() && downloadManager.pauseDownload(id))
+                }
+                "resumeDownload" -> {
+                    val id = call.argument<String>("id") ?: ""
+                    result.success(id.isNotBlank() && downloadManager.resumeDownload(id))
+                }
+                "cancelDownload" -> {
+                    val id = call.argument<String>("id") ?: ""
+                    result.success(id.isNotBlank() && downloadManager.cancelDownload(id))
+                }
                 "clearFailedDownloads" -> {
                     downloadManager.clearFailedTasks()
                     result.success(true)
@@ -782,12 +1046,117 @@ class MainActivity : FlutterActivity() {
                     }.start()
                 }
                 "getVaultData" -> {
+                    checkAutoLockTimeoutOnForeground()
                     result.success(
                         mapOf(
                             "status" to vaultManager.getStatus(),
-                            "files" to if (isVaultAccessAllowed()) vaultManager.listVaultFiles() else emptyList<Any>()
+                            "files" to if (isVaultAccessAllowed()) vaultManager.listVaultFiles() else emptyList<Any>(),
+                            "isVaultUnlocked" to isVaultAccessAllowed(),
+                            "canUseBiometric" to canUseBiometricAuth()
                         )
                     )
+                }
+                "authenticateVaultBiometric" -> {
+                    val enableMode = call.argument<Boolean>("enableMode") ?: false
+                    val tr = localStore.isTurkish()
+                    if (!canUseBiometricAuth()) {
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "message" to if (tr) "Cihazda kayıtlı biyometrik doğrulama bulunamadı." else "No biometric credentials enrolled on this device."
+                            )
+                        )
+                        return@setMethodCallHandler
+                    }
+                    runOnUiThread {
+                        var replied = false
+                        fun replyOnce(payload: Map<String, Any>) {
+                            if (!replied) {
+                                replied = true
+                                isBiometricPromptShowing = false
+                                result.success(payload)
+                            }
+                        }
+                        try {
+                            isBiometricPromptShowing = true
+                            val executor = ContextCompat.getMainExecutor(this)
+                            val prompt = BiometricPrompt(
+                                this,
+                                executor,
+                                object : BiometricPrompt.AuthenticationCallback() {
+                                    override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult) {
+                                        if (enableMode) {
+                                            vaultManager.setBiometricEnabled(true)
+                                        }
+                                        vaultSessionUnlocked = true
+                                        vaultBackgroundedAtMs = 0L
+                                        replyOnce(
+                                            mapOf(
+                                                "ok" to true,
+                                                "status" to vaultManager.getStatus(),
+                                                "isVaultUnlocked" to isVaultAccessAllowed()
+                                            )
+                                        )
+                                    }
+
+                                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                        replyOnce(
+                                            mapOf(
+                                                "ok" to false,
+                                                "errorCode" to errorCode,
+                                                "message" to errString.toString()
+                                            )
+                                        )
+                                    }
+                                }
+                            )
+                            val info = BiometricPrompt.PromptInfo.Builder()
+                                .setTitle(if (tr) "Aether Gizli Kasa" else "Aether Private Vault")
+                                .setSubtitle(
+                                    if (enableMode) {
+                                        if (tr) "Kasa için biyometrik kilidi etkinleştir" else "Enable biometric unlock for Vault"
+                                    } else {
+                                        if (tr) "Şifreli dosyaların kilidini açın" else "Verify identity to unlock encrypted files"
+                                    }
+                                )
+                                .setNegativeButtonText(if (tr) "İptal" else "Cancel")
+                                .setAllowedAuthenticators(
+                                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                                        BiometricManager.Authenticators.BIOMETRIC_WEAK
+                                )
+                                .build()
+                            prompt.authenticate(info)
+                        } catch (e: Exception) {
+                            replyOnce(
+                                mapOf(
+                                    "ok" to false,
+                                    "message" to (e.localizedMessage ?: if (tr) "Biyometrik istem başlatılamadı." else "Unable to start biometric prompt.")
+                                )
+                            )
+                        }
+                    }
+                }
+                "setVaultBiometric" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    if (!isVaultAccessAllowed()) {
+                        result.success(mapOf("ok" to false, "status" to vaultManager.getStatus()))
+                        return@setMethodCallHandler
+                    }
+                    if (enabled && (!vaultManager.isPasswordEnabled() || !canUseBiometricAuth())) {
+                        result.success(mapOf("ok" to false, "status" to vaultManager.getStatus()))
+                        return@setMethodCallHandler
+                    }
+                    vaultManager.setBiometricEnabled(enabled)
+                    result.success(mapOf("ok" to true, "status" to vaultManager.getStatus()))
+                }
+                "setVaultAutoLock" -> {
+                    if (!isVaultAccessAllowed()) {
+                        result.success(mapOf("ok" to false, "status" to vaultManager.getStatus()))
+                        return@setMethodCallHandler
+                    }
+                    val seconds = call.argument<Number>("seconds")?.toInt() ?: 60
+                    vaultManager.setAutoLockSeconds(seconds)
+                    result.success(mapOf("ok" to true, "status" to vaultManager.getStatus()))
                 }
                 "setVaultPassword" -> {
                     val newPin = call.argument<String>("newPin") ?: ""
@@ -1229,7 +1598,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun captureTabSnapshot(tabId: String, wv: WebView?) {
-        if (wv == null) return
+        if (wv == null || tabId.startsWith("incognito_")) return
         val tabUrl = tabUrls[tabId] ?: ""
         if (tabUrl.isBlank() || wv.width <= 0 || wv.height <= 0) return
         try {
@@ -1257,6 +1626,14 @@ class MainActivity : FlutterActivity() {
         isHomePage: Boolean,
         forceLoad: Boolean = false
     ) {
+        if (tabId.startsWith("incognito_")) incognitoTabIds.add(tabId)
+        if (!supportsWebViewProfiles()) {
+            if (tabId.startsWith("incognito_") && tabId !in isolatedIncognitoTabs) {
+                android.webkit.CookieManager.getInstance().setAcceptCookie(false)
+            } else if (!tabId.startsWith("incognito_")) {
+                android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+            }
+        }
         val prevId = activeTabId
         if (prevId != tabId) {
             tabWebViews[prevId]?.apply {
@@ -1331,20 +1708,48 @@ class MainActivity : FlutterActivity() {
         tabTitles.remove(tabId)
         tabProgress.remove(tabId)
         tabPreviews.remove(tabId)
+        isolatedIncognitoTabs.remove(tabId)
+        incognitoTabIds.remove(tabId)
+        desktopModeTabs.remove(tabId)
+        readerModeTabs.remove(tabId)
         if (removed != null) {
             (removed.parent as? android.view.ViewGroup)?.removeView(removed)
+            if (tabId.startsWith("incognito_")) {
+                removed.clearCache(true)
+                removed.clearFormData()
+                removed.clearHistory()
+            }
             removed.stopLoading()
             removed.destroy()
+        }
+        if (tabId.startsWith("incognito_")) clearIncognitoData()
+    }
+
+    private fun clearIncognitoData() {
+        if (incognitoTabIds.isEmpty()) {
+            if (supportsWebViewProfiles()) {
+                try {
+                    androidx.webkit.ProfileStore.getInstance().deleteProfile(INCOGNITO_PROFILE_NAME)
+                } catch (_: Exception) {
+                }
+            } else {
+                android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+            }
         }
     }
 
     private fun closeAllTabsNative() {
         val all = tabWebViews.values.toList()
+        val hadIncognito = incognitoTabIds.isNotEmpty()
         tabWebViews.clear()
         tabUrls.clear()
         tabTitles.clear()
         tabProgress.clear()
         tabPreviews.clear()
+        isolatedIncognitoTabs.clear()
+        incognitoTabIds.clear()
+        desktopModeTabs.clear()
+        readerModeTabs.clear()
         isContainerVisible = false
         tabContainer?.visibility = View.GONE
         for (wv in all) {
@@ -1352,6 +1757,7 @@ class MainActivity : FlutterActivity() {
             wv.stopLoading()
             wv.destroy()
         }
+        if (hadIncognito) clearIncognitoData()
     }
 
     private fun getOrCreateTabWebView(tabId: String): WebView {
@@ -1363,14 +1769,51 @@ class MainActivity : FlutterActivity() {
             val victim = tabWebViews.remove(eldestKey)
             if (victim != null) {
                 (victim.parent as? android.view.ViewGroup)?.removeView(victim)
+                if (eldestKey.startsWith("incognito_")) {
+                    victim.clearCache(true)
+                    victim.clearFormData()
+                    victim.clearHistory()
+                }
                 victim.stopLoading()
                 victim.destroy()
             }
         }
 
         val webView = WebView(this).apply {
+            if (tabId.startsWith("incognito_") && supportsWebViewProfiles()) {
+                try {
+                    androidx.webkit.WebViewCompat.setProfile(this, INCOGNITO_PROFILE_NAME)
+                    isolatedIncognitoTabs.add(tabId)
+                } catch (_: Exception) {
+                }
+            }
             setBackgroundColor(0xFF0A0B0E.toInt())
             malwareShield.hardenWebView(this)
+            if (tabId in desktopModeTabs) {
+                settings.userAgentString = HARDENED_DESKTOP_UA
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+            }
+            if (tabId.startsWith("incognito_")) {
+                settings.domStorageEnabled = false
+                settings.databaseEnabled = false
+                settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+                settings.saveFormData = false
+            }
+            setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
+                if (tabId == activeTabId) {
+                    runOnUiThread {
+                        methodChannel?.invokeMethod(
+                            "onFindMatches",
+                            mapOf(
+                                "active" to activeMatchOrdinal,
+                                "total" to numberOfMatches,
+                                "done" to isDoneCounting
+                            )
+                        )
+                    }
+                }
+            }
 
             addJavascriptInterface(
                 object {
@@ -1595,6 +2038,7 @@ class MainActivity : FlutterActivity() {
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    readerModeTabs.remove(tabId)
                     if (tabId == activeTabId) forceExitCinemaUi()
                     if (url != null) {
                         val prevUrl = tabUrls[tabId] ?: ""
@@ -1610,6 +2054,7 @@ class MainActivity : FlutterActivity() {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     val prevUrl = tabUrls[tabId] ?: ""
                     if (url != null && url != prevUrl && !isReload) {
+                        readerModeTabs.remove(tabId)
                         if (tabId == activeTabId) {
                             forceExitCinemaUi()
                             if (mediaSniffer.shouldClearForUrlChange(prevUrl, url)) {
@@ -1628,7 +2073,7 @@ class MainActivity : FlutterActivity() {
                     if (!domTitle.isNullOrBlank()) {
                         tabTitles[tabId] = domTitle
                     }
-                    if (!url.isNullOrBlank() && (url.startsWith("https://") || url.startsWith("http://"))) {
+                    if (!tabId.startsWith("incognito_") && !url.isNullOrBlank() && (url.startsWith("https://") || url.startsWith("http://"))) {
                         localStore.recordDomainVisit(url, domTitle ?: (tabTitles[tabId] ?: ""))
                     }
                     tabProgress[tabId] = 100
@@ -2130,13 +2575,33 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        checkAutoLockTimeoutOnForeground()
+    }
+
     override fun onPause() {
         localVideoPlayer?.pause()
         super.onPause()
     }
 
+    override fun onStop() {
+        if (::vaultManager.isInitialized && vaultManager.isPasswordEnabled() && vaultSessionUnlocked && !isBiometricPromptShowing) {
+            val timeoutSec = vaultManager.getAutoLockSeconds()
+            if (timeoutSec == 0) {
+                vaultSessionUnlocked = false
+                vaultManager.clearPreviewCache()
+                vaultBackgroundedAtMs = 0L
+            } else if (timeoutSec > 0) {
+                vaultBackgroundedAtMs = System.currentTimeMillis()
+            }
+        }
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
+        checkAutoLockTimeoutOnForeground()
         if (localVideoPlayer == null) {
             vaultManager.clearPreviewCache()
         }

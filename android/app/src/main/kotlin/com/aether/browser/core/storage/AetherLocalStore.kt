@@ -16,7 +16,7 @@ class AetherLocalStore(context: Context) {
 
     companion object {
         private const val DB_NAME = "aether_browser.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         private const val LEGACY_PREFS_NAME = "aether_local_store"
         private const val KEY_SEARCH_ENGINE = "search_engine"
@@ -28,7 +28,19 @@ class AetherLocalStore(context: Context) {
         private const val KEY_DOWNLOAD_TO_VAULT = "download_to_vault_default"
         private const val KEY_ACTIVE_TAB_INDEX = "saved_active_tab_index"
         private const val KEY_LANGUAGE = "app_language"
+        private const val KEY_BOOKMARKS_SEEDED = "bookmarks_seeded"
         private const val MAX_FREQUENT_DOMAINS = 24
+
+        val DEFAULT_BOOKMARKS: List<Pair<String, String>> = listOf(
+            "https://www.temu.com" to "Temu",
+            "https://discord.com" to "Discord",
+            "https://www.youtube.com" to "YouTube",
+            "https://x.com" to "X",
+            "https://www.google.com" to "Google",
+            "https://github.com" to "GitHub",
+            "https://www.reddit.com" to "Reddit",
+            "https://www.twitch.tv" to "Twitch"
+        )
     }
 
     private class DbHelper(ctx: Context) : SQLiteOpenHelper(ctx, DB_NAME, null, DB_VERSION) {
@@ -60,6 +72,8 @@ class AetherLocalStore(context: Context) {
                     "visit_count INTEGER NOT NULL, " +
                     "last_visited_ms INTEGER NOT NULL)"
             )
+            db.execSQL("CREATE TABLE IF NOT EXISTS bookmarks (url TEXT PRIMARY KEY, title TEXT NOT NULL, pos INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS reading_list (url TEXT PRIMARY KEY, title TEXT NOT NULL, saved_at_ms INTEGER NOT NULL)")
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -76,6 +90,34 @@ class AetherLocalStore(context: Context) {
 
     init {
         migrateFromLegacyPrefsIfNeeded()
+        seedDefaultBookmarksIfNeeded()
+    }
+
+    private fun seedDefaultBookmarksIfNeeded() {
+        synchronized(lock) {
+            if (getSetting(KEY_BOOKMARKS_SEEDED, "false") == "true") return
+            val db = dbHelper.writableDatabase
+            val count = db.rawQuery("SELECT COUNT(*) FROM bookmarks", null).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
+            if (count == 0) {
+                db.beginTransaction()
+                try {
+                    DEFAULT_BOOKMARKS.forEachIndexed { index, (url, title) ->
+                        val cv = ContentValues().apply {
+                            put("url", url)
+                            put("title", title)
+                            put("pos", index)
+                        }
+                        db.insertWithOnConflict("bookmarks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+            setSetting(KEY_BOOKMARKS_SEEDED, "true")
+        }
     }
 
     private fun migrateFromLegacyPrefsIfNeeded() {
@@ -493,4 +535,98 @@ class AetherLocalStore(context: Context) {
             dbHelper.writableDatabase.delete("frequent_domains", null, null)
         }
     }
+
+    fun getBookmarks(): List<Map<String, Any>> = synchronized(lock) {
+        val out = mutableListOf<Map<String, Any>>()
+        dbHelper.readableDatabase.rawQuery("SELECT url, title FROM bookmarks ORDER BY pos ASC", null).use { c ->
+            while (c.moveToNext()) out.add(mapOf("url" to c.getString(0), "title" to c.getString(1)))
+        }
+        out
+    }
+
+    fun saveBookmark(url: String, title: String): Boolean = synchronized(lock) {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return@synchronized false
+        val uri = try {
+            URI(trimmed).takeIf { !it.host.isNullOrBlank() } ?: return@synchronized false
+        } catch (_: Exception) {
+            return@synchronized false
+        }
+        val db = dbHelper.writableDatabase
+        val exists = db.rawQuery("SELECT pos FROM bookmarks WHERE url = ?", arrayOf(trimmed)).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else -1
+        }
+        val cleanTitle = title.trim().ifBlank { uri.host?.removePrefix("www.") ?: trimmed }
+        val cv = ContentValues().apply {
+            put("url", trimmed)
+            put("title", cleanTitle)
+            put("pos", if (exists >= 0) exists else getBookmarks().size)
+        }
+        db.insertWithOnConflict("bookmarks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        true
+    }
+
+    fun removeBookmark(url: String) = synchronized(lock) { dbHelper.writableDatabase.delete("bookmarks", "url = ?", arrayOf(url)) }
+
+    fun reorderBookmarks(urls: List<String>) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            urls.forEachIndexed { i, url ->
+                val cv = ContentValues().apply { put("pos", i) }
+                db.update("bookmarks", cv, "url = ?", arrayOf(url))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun resetDefaultBookmarks() = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("bookmarks", null, null)
+            DEFAULT_BOOKMARKS.forEachIndexed { index, (url, title) ->
+                val cv = ContentValues().apply {
+                    put("url", url)
+                    put("title", title)
+                    put("pos", index)
+                }
+                db.insertWithOnConflict("bookmarks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            setSetting(KEY_BOOKMARKS_SEEDED, "true")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getReadingList(): List<Map<String, Any>> = synchronized(lock) {
+        val out = mutableListOf<Map<String, Any>>()
+        dbHelper.readableDatabase.rawQuery("SELECT url, title, saved_at_ms FROM reading_list ORDER BY saved_at_ms DESC", null).use { c ->
+            while (c.moveToNext()) out.add(mapOf("url" to c.getString(0), "title" to c.getString(1), "savedAtMs" to c.getLong(2)))
+        }
+        out
+    }
+
+    fun saveToReadingList(url: String, title: String): Boolean = synchronized(lock) {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return@synchronized false
+        val uri = try {
+            URI(trimmed).takeIf { !it.host.isNullOrBlank() } ?: return@synchronized false
+        } catch (_: Exception) {
+            return@synchronized false
+        }
+        val cleanTitle = title.trim().ifBlank { uri.host?.removePrefix("www.") ?: trimmed }
+        val cv = ContentValues().apply {
+            put("url", trimmed)
+            put("title", cleanTitle)
+            put("saved_at_ms", System.currentTimeMillis())
+        }
+        dbHelper.writableDatabase.insertWithOnConflict("reading_list", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        true
+    }
+
+    fun removeFromReadingList(url: String) = synchronized(lock) { dbHelper.writableDatabase.delete("reading_list", "url = ?", arrayOf(url)) }
 }

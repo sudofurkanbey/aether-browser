@@ -31,7 +31,8 @@ class AetherDownloadsScreen extends StatefulWidget {
   State<AetherDownloadsScreen> createState() => _AetherDownloadsScreenState();
 }
 
-class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
+class _AetherDownloadsScreenState extends State<AetherDownloadsScreen>
+    with WidgetsBindingObserver {
   static const MethodChannel _engineChannel =
       MethodChannel('com.aether.browser/engine');
 
@@ -49,6 +50,11 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
 
   bool _vaultPasswordEnabled = false;
   bool _vaultUnlocked = false;
+  bool _vaultBiometricEnabled = false;
+  bool _canUseBiometric = false;
+  int _vaultAutoLockSec = 60;
+  bool _biometricAutoTriggeredForVisit = false;
+  bool _biometricBusy = false;
   int _lockoutSec = 0;
   int _vaultTotalBytes = 0;
 
@@ -68,6 +74,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _downloads = widget.initialDownloads;
     _streams = widget.initialStreams;
     _downloadToVaultDefault = widget.initialDownloadToVault;
@@ -79,7 +86,16 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _biometricAutoTriggeredForVisit = false;
+      _refreshData();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _refreshTimer?.cancel();
     _toastTimer?.cancel();
     _pinController.dispose();
@@ -112,9 +128,14 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
             (vMap['status'] as Map?) ?? {},
           );
           _vaultPasswordEnabled = status['isPasswordEnabled'] == true;
+          _vaultBiometricEnabled = status['isBiometricEnabled'] == true;
+          _vaultAutoLockSec = (status['autoLockSeconds'] as num?)?.toInt() ?? 60;
+          _canUseBiometric = vMap['canUseBiometric'] == true;
           _lockoutSec = (status['lockoutRemainingSec'] as num?)?.toInt() ?? 0;
           _vaultTotalBytes = (status['totalSizeBytes'] as num?)?.toInt() ?? 0;
-          if (!_vaultPasswordEnabled) {
+          if (vMap.containsKey('isVaultUnlocked')) {
+            _vaultUnlocked = vMap['isVaultUnlocked'] == true;
+          } else if (!_vaultPasswordEnabled) {
             _vaultUnlocked = true;
           }
           _vaultFiles = ((vMap['files'] as List?) ?? [])
@@ -123,6 +144,57 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
         }
       });
     } catch (_) {}
+  }
+
+  Future<bool> _authenticateBiometric({bool enableMode = false}) async {
+    if (_biometricBusy) return false;
+    setState(() => _biometricBusy = true);
+    try {
+      final raw = await _engineChannel.invokeMethod<Map>(
+        'authenticateVaultBiometric',
+        {'enableMode': enableMode},
+      );
+      if (!mounted) return false;
+      final res = Map<String, dynamic>.from(raw ?? {});
+      if (res['ok'] == true) {
+        _thumbAttempts.clear();
+        setState(() {
+          _vaultUnlocked = true;
+          if (enableMode) _vaultBiometricEnabled = true;
+        });
+        await _refreshData();
+        _notify(
+          enableMode
+              ? tr('Biometrics Enabled', 'Biyometrik Kilit Açık')
+              : tr('Private Folder Unlocked', 'Gizli Klasör Açıldı'),
+          enableMode
+              ? tr('Fingerprint / Face unlock is now active.',
+                  'Parmak izi / yüz tanıma ile kilit açma aktif edildi.')
+              : tr('Encrypted files are ready.',
+                  'Şifreli dosyalar çözülmeye hazır.'),
+          tone: ToastTone.shieldSuccess,
+        );
+        return true;
+      } else {
+        final code = (res['errorCode'] as num?)?.toInt();
+        // Error 10 (user cancel) or 13 (negative button): stay quiet
+        if (code != 10 && code != 13) {
+          final msg = (res['message'] as String?) ?? '';
+          if (msg.isNotEmpty) {
+            _notify(
+              tr('Biometric Verification Failed', 'Biyometrik Doğrulama Başarısız'),
+              msg,
+              tone: ToastTone.securityWarning,
+            );
+          }
+        }
+        return false;
+      }
+    } catch (_) {
+      return false;
+    } finally {
+      if (mounted) setState(() => _biometricBusy = false);
+    }
   }
 
   void _notify(
@@ -477,6 +549,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
   void _openThreeDotSheet() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: AetherColors.consoleBg,
       barrierColor: Colors.black.withOpacity(0.72),
       shape: const RoundedRectangleBorder(
@@ -486,134 +559,297 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
       builder: (ctx) {
         return StatefulBuilder(
           builder: (context, setModalState) {
-            return Padding(
-              padding: const EdgeInsets.fromLTRB(18, 12, 18, 22),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: AetherColors.hairlineStrong,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    tr('Download Options', 'İndirme Seçenekleri'),
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      color: AetherColors.alabasterText,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.all(13),
-                    decoration: BoxDecoration(
-                      color: AetherColors.graphiteSurface,
-                      borderRadius: BorderRadius.circular(AetherRadius.md),
-                      border: Border.all(color: AetherColors.glassBorder),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                tr('Download directly to Private',
-                                    'Doğrudan Gizli\'ye indir'),
-                                style: const TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: AetherColors.alabasterText,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                tr('Encrypts new downloads in a gallery-hidden folder.',
-                                    'Yeni indirmeleri galeriye kapalı klasöre şifreler.'),
-                                style: const TextStyle(
-                                  fontSize: 11.5,
-                                  color: AetherColors.mutedSlateText,
-                                ),
-                              ),
-                            ],
+            final lockOptions = <(int, String)>[
+              (0, tr('Immediate', 'Hemen')),
+              (60, tr('1 min', '1 dk')),
+              (300, tr('5 min', '5 dk')),
+              (-1, tr('Off', 'Kapalı')),
+            ];
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.82,
+                ),
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 22),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 36,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: AetherColors.hairlineStrong,
+                            borderRadius: BorderRadius.circular(2),
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        AetherSwitch(
-                          value: _downloadToVaultDefault,
-                          onChanged: (val) async {
-                            setState(() => _downloadToVaultDefault = val);
-                            setModalState(() {});
-                            await widget.onToggleDownloadToVault(val);
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        tr('Download & Vault Options',
+                            'İndirme ve Kasa Seçenekleri'),
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: AetherColors.alabasterText,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(13),
+                        decoration: BoxDecoration(
+                          color: AetherColors.graphiteSurface,
+                          borderRadius:
+                              BorderRadius.circular(AetherRadius.md),
+                          border: Border.all(color: AetherColors.glassBorder),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    tr('Download directly to Private',
+                                        'Doğrudan Gizli\'ye indir'),
+                                    style: const TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: AetherColors.alabasterText,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    tr('Encrypts new downloads in a gallery-hidden folder.',
+                                        'Yeni indirmeleri galeriye kapalı klasöre şifreler.'),
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      color: AetherColors.mutedSlateText,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            AetherSwitch(
+                              value: _downloadToVaultDefault,
+                              onChanged: (val) async {
+                                setState(() => _downloadToVaultDefault = val);
+                                setModalState(() {});
+                                await widget.onToggleDownloadToVault(val);
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      _buildMenuActionTile(
+                        icon: _vaultPasswordEnabled
+                            ? Icons.password_rounded
+                            : Icons.lock_outline_rounded,
+                        label: _vaultPasswordEnabled
+                            ? tr('Change Private folder password',
+                                'Gizli klasör parolasını değiştir')
+                            : tr('Set Private folder password (Optional)',
+                                'Gizli klasör parolası oluştur (Opsiyonel)'),
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          _showPasswordSetupDialog(disableMode: false);
+                        },
+                      ),
+                      if (_vaultPasswordEnabled) ...[
+                        if (_canUseBiometric && _vaultUnlocked) ...[
+                          const SizedBox(height: 10),
+                          Container(
+                            padding: const EdgeInsets.all(13),
+                            decoration: BoxDecoration(
+                              color: AetherColors.graphiteSurface,
+                              borderRadius:
+                                  BorderRadius.circular(AetherRadius.md),
+                              border:
+                                  Border.all(color: AetherColors.glassBorder),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.fingerprint_rounded,
+                                  size: 20,
+                                  color: AetherColors.sageProtected,
+                                ),
+                                const SizedBox(width: 11),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        tr('Biometric unlock',
+                                            'Biyometrik kilit açma'),
+                                        style: const TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: AetherColors.alabasterText,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        tr('Fingerprint or face unlock for Private Vault.',
+                                            'Gizli Kasa için parmak izi veya yüz tanıma.'),
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: AetherColors.mutedSlateText,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                AetherSwitch(
+                                  value: _vaultBiometricEnabled,
+                                  onChanged: (val) async {
+                                    if (val) {
+                                      Navigator.of(ctx).pop();
+                                      await _authenticateBiometric(
+                                          enableMode: true);
+                                    } else {
+                                      await _engineChannel.invokeMethod(
+                                        'setVaultBiometric',
+                                        {'enabled': false},
+                                      );
+                                      setState(
+                                          () => _vaultBiometricEnabled = false);
+                                      setModalState(() {});
+                                    }
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        if (_vaultUnlocked) ...[
+                          const SizedBox(height: 10),
+                          Container(
+                            padding: const EdgeInsets.all(13),
+                            decoration: BoxDecoration(
+                              color: AetherColors.graphiteSurface,
+                              borderRadius:
+                                  BorderRadius.circular(AetherRadius.md),
+                              border:
+                                  Border.all(color: AetherColors.glassBorder),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  tr('Auto-lock in background',
+                                      'Arka planda otomatik kilitleme'),
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: AetherColors.alabasterText,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: lockOptions.map((opt) {
+                                    final selected =
+                                        _vaultAutoLockSec == opt.$1;
+                                    return AetherPressable(
+                                      enableHaptics: true,
+                                      onTap: () async {
+                                        setState(
+                                            () => _vaultAutoLockSec = opt.$1);
+                                        setModalState(() {});
+                                        await _engineChannel.invokeMethod(
+                                          'setVaultAutoLock',
+                                          {'seconds': opt.$1},
+                                        );
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 7,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: selected
+                                              ? AetherColors.primaryAction
+                                              : AetherColors.elevatedCard,
+                                          borderRadius: BorderRadius.circular(
+                                              AetherRadius.sm),
+                                          border: Border.all(
+                                            color: selected
+                                                ? AetherColors.primaryAction
+                                                : AetherColors.glassBorder,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          opt.$2,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: selected
+                                                ? AetherColors.primaryActionInk
+                                                : AetherColors.alabasterText,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }).toList(),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        _buildMenuActionTile(
+                          icon: Icons.lock_open_rounded,
+                          label: tr('Remove Private folder password',
+                              'Gizli klasör parolasını kaldır'),
+                          isDanger: true,
+                          onTap: () {
+                            Navigator.of(ctx).pop();
+                            _showPasswordSetupDialog(disableMode: true);
                           },
                         ),
+                        if (_vaultUnlocked) ...[
+                          const SizedBox(height: 8),
+                          _buildMenuActionTile(
+                            icon: Icons.lock_rounded,
+                            label: tr('Lock Private folder now',
+                                'Gizli klasörü hemen kilitle'),
+                            onTap: () async {
+                              Navigator.of(ctx).pop();
+                              await _engineChannel
+                                  .invokeMethod('lockVaultPreview');
+                              setState(() => _vaultUnlocked = false);
+                              _notify(
+                                tr('Private Folder Locked',
+                                    'Gizli Klasör Kilitlendi'),
+                                tr('Preview cache cleared.',
+                                    'Önizleme önbelleği temizlendi.'),
+                              );
+                            },
+                          ),
+                        ],
                       ],
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  _buildMenuActionTile(
-                    icon: _vaultPasswordEnabled
-                        ? Icons.password_rounded
-                        : Icons.lock_outline_rounded,
-                    label: _vaultPasswordEnabled
-                        ? tr('Change Private folder password',
-                            'Gizli klasör parolasını değiştir')
-                        : tr('Set Private folder password (Optional)',
-                            'Gizli klasör parolası oluştur (Opsiyonel)'),
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      _showPasswordSetupDialog(disableMode: false);
-                    },
-                  ),
-                  if (_vaultPasswordEnabled) ...[
-                    const SizedBox(height: 8),
-                    _buildMenuActionTile(
-                      icon: Icons.lock_open_rounded,
-                      label: tr('Remove Private folder password',
-                          'Gizli klasör parolasını kaldır'),
-                      isDanger: true,
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        _showPasswordSetupDialog(disableMode: true);
-                      },
-                    ),
-                    if (_vaultUnlocked) ...[
                       const SizedBox(height: 8),
                       _buildMenuActionTile(
-                        icon: Icons.lock_rounded,
-                        label: tr('Lock Private folder now',
-                            'Gizli klasörü hemen kilitle'),
-                        onTap: () async {
+                        icon: Icons.folder_open_rounded,
+                        label: tr('Open system Downloads folder',
+                            'Sistem İndirilenler klasörünü aç'),
+                        onTap: () {
                           Navigator.of(ctx).pop();
-                          await _engineChannel.invokeMethod('lockVaultPreview');
-                          setState(() => _vaultUnlocked = false);
-                          _notify(
-                            tr('Private Folder Locked', 'Gizli Klasör Kilitlendi'),
-                            tr('Preview cache cleared.', 'Önizleme önbelleği temizlendi.'),
-                          );
+                          _engineChannel.invokeMethod('openDownloadsFolder');
                         },
                       ),
                     ],
-                  ],
-                  const SizedBox(height: 8),
-                  _buildMenuActionTile(
-                    icon: Icons.folder_open_rounded,
-                    label: tr('Open system Downloads folder',
-                        'Sistem İndirilenler klasörünü aç'),
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      _engineChannel.invokeMethod('openDownloadsFolder');
-                    },
                   ),
-                ],
+                ),
               ),
             );
           },
@@ -888,6 +1124,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
                           isAccent: true,
                           onTap: () {
                             _thumbAttempts.clear();
+                            _biometricAutoTriggeredForVisit = false;
                             setState(() => _currentFolder = 'vault');
                           },
                         ),
@@ -910,17 +1147,23 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
                     ),
                     const SizedBox(height: 8),
                     ...activeTasks.map((d) {
+                      final taskId = (d['id'] as String?) ?? '';
                       final name = (d['fileName'] as String?) ??
                           tr('file', 'dosya');
                       final status = (d['statusLabel'] as String?) ?? '';
                       final pct = (d['progressPercent'] as num?)?.toInt() ?? 0;
+                      final isPaused = d['isPaused'] == true;
                       return Container(
                         margin: const EdgeInsets.only(bottom: 8),
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
                           color: AetherColors.graphiteSurface,
                           borderRadius: BorderRadius.circular(AetherRadius.md),
-                          border: Border.all(color: AetherColors.glassBorder),
+                          border: Border.all(
+                            color: isPaused
+                                ? AetherColors.ochreWarning.withOpacity(0.45)
+                                : AetherColors.glassBorder,
+                          ),
                         ),
                         child: Row(
                           children: [
@@ -934,15 +1177,19 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
                                     value: (pct / 100.0).clamp(0.06, 0.99),
                                     strokeWidth: 2.2,
                                     backgroundColor: AetherColors.elevatedCard,
-                                    color: AetherColors.alabasterText,
+                                    color: isPaused
+                                        ? AetherColors.ochreWarning
+                                        : AetherColors.alabasterText,
                                   ),
                                   Text(
                                     '$pct',
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontFamily: 'monospace',
                                       fontSize: 10,
                                       fontWeight: FontWeight.w700,
-                                      color: AetherColors.alabasterText,
+                                      color: isPaused
+                                          ? AetherColors.ochreWarning
+                                          : AetherColors.alabasterText,
                                     ),
                                   ),
                                 ],
@@ -966,12 +1213,78 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
                                   const SizedBox(height: 2),
                                   Text(
                                     status,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 12,
-                                      color: AetherColors.mutedSlateText,
+                                      color: isPaused
+                                          ? AetherColors.ochreWarning
+                                          : AetherColors.mutedSlateText,
                                     ),
                                   ),
                                 ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            AetherPressable(
+                              enableHaptics: true,
+                              onTap: () async {
+                                await _engineChannel.invokeMethod(
+                                  isPaused ? 'resumeDownload' : 'pauseDownload',
+                                  {'id': taskId},
+                                );
+                                await _refreshData();
+                              },
+                              child: Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: AetherColors.elevatedCard,
+                                  borderRadius:
+                                      BorderRadius.circular(AetherRadius.sm),
+                                  border: Border.all(
+                                    color: isPaused
+                                        ? AetherColors.sageProtected
+                                            .withOpacity(0.55)
+                                        : AetherColors.glassBorder,
+                                  ),
+                                ),
+                                child: Icon(
+                                  isPaused
+                                      ? Icons.play_arrow_rounded
+                                      : Icons.pause_rounded,
+                                  size: 18,
+                                  color: isPaused
+                                      ? AetherColors.sageProtected
+                                      : AetherColors.alabasterText,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            AetherPressable(
+                              enableHaptics: true,
+                              onTap: () async {
+                                await _engineChannel.invokeMethod(
+                                  'cancelDownload',
+                                  {'id': taskId},
+                                );
+                                await _refreshData();
+                              },
+                              child: Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: AetherColors.terracottaDangerSoft,
+                                  borderRadius:
+                                      BorderRadius.circular(AetherRadius.sm),
+                                  border: Border.all(
+                                    color: AetherColors.terracottaDanger
+                                        .withOpacity(0.45),
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.close_rounded,
+                                  size: 16,
+                                  color: AetherColors.terracottaDanger,
+                                ),
                               ),
                             ),
                           ],
@@ -1147,6 +1460,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
                       final name = (d['fileName'] as String?) ??
                           tr('file', 'dosya');
                       final status = (d['statusLabel'] as String?) ?? '';
+                      final canResume = d['canResume'] == true;
                       return Container(
                         margin: const EdgeInsets.only(bottom: 8),
                         padding: const EdgeInsets.all(13),
@@ -1199,6 +1513,53 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
                                 ],
                               ),
                             ),
+                            if (canResume) ...[
+                              const SizedBox(width: 6),
+                              AetherPressable(
+                                enableHaptics: true,
+                                onTap: () async {
+                                  await _engineChannel.invokeMethod(
+                                    'resumeDownload',
+                                    {'id': taskId},
+                                  );
+                                  await _refreshData();
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AetherColors.sageProtectedSoft,
+                                    borderRadius: BorderRadius.circular(
+                                        AetherRadius.sm),
+                                    border: Border.all(
+                                      color: AetherColors.sageProtected
+                                          .withOpacity(0.55),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.refresh_rounded,
+                                        size: 13,
+                                        color: AetherColors.sageProtected,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        tr('Resume', 'Devam Et'),
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: AetherColors.sageProtected,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                             AetherPressable(
                               onTap: () async {
                                 await _engineChannel.invokeMethod(
@@ -1533,6 +1894,16 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
 
   Widget _buildVaultFolderView() {
     if (_vaultPasswordEnabled && !_vaultUnlocked) {
+      if (_vaultBiometricEnabled &&
+          _canUseBiometric &&
+          !_biometricAutoTriggeredForVisit) {
+        _biometricAutoTriggeredForVisit = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _vaultPasswordEnabled && !_vaultUnlocked) {
+            _authenticateBiometric();
+          }
+        });
+      }
       return Center(
         key: const ValueKey('folder_vault_locked'),
         child: SingleChildScrollView(
@@ -1637,6 +2008,50 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen> {
                     ),
                   ),
                 ),
+                if (_vaultBiometricEnabled && _canUseBiometric) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: AetherPressable(
+                      enableHaptics: true,
+                      onTap:
+                          _biometricBusy ? null : () => _authenticateBiometric(),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: AetherColors.elevatedCard,
+                          borderRadius: BorderRadius.circular(AetherRadius.md),
+                          border: Border.all(
+                            color: AetherColors.sageProtected.withOpacity(0.45),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(
+                              Icons.fingerprint_rounded,
+                              size: 18,
+                              color: AetherColors.sageProtected,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _biometricBusy
+                                  ? tr('Verifying...', 'Doğrulanıyor...')
+                                  : tr('Unlock with Biometrics',
+                                      'Biyometrik ile Kilidi Aç'),
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: AetherColors.alabasterText,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

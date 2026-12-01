@@ -72,6 +72,7 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
   Timer? _telemetryTimer;
   Timer? _toastTimer;
   Timer? _debounceTimer;
+  Timer? _bootstrapFallbackTimer;
 
   bool _isHomePage = true;
   bool _bootstrapReady = false;
@@ -141,6 +142,32 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
   List<Map<String, dynamic>> _downloads = [];
   List<Map<String, dynamic>> _auditEvents = [];
   List<FrequentDomainEntry> _frequentDomains = [];
+  List<Map<String, dynamic>> _bookmarks = [
+    {'url': 'https://www.temu.com', 'title': 'Temu'},
+    {'url': 'https://discord.com', 'title': 'Discord'},
+    {'url': 'https://www.youtube.com', 'title': 'YouTube'},
+    {'url': 'https://x.com', 'title': 'X'},
+    {'url': 'https://www.google.com', 'title': 'Google'},
+    {'url': 'https://github.com', 'title': 'GitHub'},
+    {'url': 'https://www.reddit.com', 'title': 'Reddit'},
+    {'url': 'https://www.twitch.tv', 'title': 'Twitch'},
+  ];
+  List<Map<String, dynamic>> _readingList = [];
+  bool _desktopMode = false;
+  bool _readerMode = false;
+  final Set<String> _desktopTabIds = {};
+  final Set<String> _readerTabIds = {};
+
+  bool _isFindBarOpen = false;
+  final TextEditingController _findController = TextEditingController();
+  final FocusNode _findFocusNode = FocusNode();
+  int _findActiveMatch = 0;
+  int _findTotalMatches = 0;
+  DateTime? _lastBackPressAt;
+
+  bool get _isIncognitoTab =>
+      _activeTabIndex < _tabs.length &&
+      _tabs[_activeTabIndex].id.startsWith('incognito_');
 
   AetherToastMessage? _activeToast;
   late final AnimationController _pulseController;
@@ -167,7 +194,7 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     _engineChannel.setMethodCallHandler(_handleNativeEngineCallback);
     _syncNativeWebViewVisibility();
     _loadBootstrapState();
-    Future.delayed(const Duration(milliseconds: 650), () {
+    _bootstrapFallbackTimer = Timer(const Duration(milliseconds: 650), () {
       if (mounted && !_bootstrapReady) {
         setState(() => _bootstrapReady = true);
       }
@@ -225,8 +252,93 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
         );
       }
       return true;
+    } else if (call.method == 'onFindMatches') {
+      final args = call.arguments is Map
+          ? Map<String, dynamic>.from(call.arguments as Map)
+          : <String, dynamic>{};
+      if (mounted) {
+        setState(() {
+          _findActiveMatch = (args['active'] as num?)?.toInt() ?? 0;
+          _findTotalMatches = (args['total'] as num?)?.toInt() ?? 0;
+        });
+      }
+      return true;
+    } else if (call.method == 'onSharedMediaImported') {
+      final args = call.arguments is Map
+          ? Map<String, dynamic>.from(call.arguments as Map)
+          : <String, dynamic>{};
+      final title = (args['title'] as String?) ??
+          tr('Added to Private Vault', "Gizli Kasa'ya Eklendi");
+      final msg = (args['message'] as String?) ?? '';
+      final isWarn = args['isWarning'] == true;
+      if (mounted && msg.isNotEmpty) {
+        _showCustomToast(
+          title,
+          msg,
+          tone: isWarn ? ToastTone.securityWarning : ToastTone.shieldSuccess,
+        );
+      }
+      return true;
     }
     return null;
+  }
+
+  void _closeFindBar() {
+    _findFocusNode.unfocus();
+    _findController.clear();
+    _engineChannel.invokeMethod('clearFind').catchError((_) {});
+    if (mounted) {
+      setState(() {
+        _isFindBarOpen = false;
+        _findActiveMatch = 0;
+        _findTotalMatches = 0;
+      });
+    }
+  }
+
+  Future<void> _handleInAppBack({bool allowExitOnHome = false}) async {
+    if (_isCinemaModeActive) {
+      await _exitCinemaMode();
+      return;
+    }
+    if (_isFindBarOpen) {
+      _closeFindBar();
+      return;
+    }
+    if (_isTabsScreenOpen) {
+      _closeTabsScreen();
+      return;
+    }
+    if (_urlFocusNode.hasFocus) {
+      _urlFocusNode.unfocus();
+      setState(() => _suggestions = []);
+      return;
+    }
+    if (!_isHomePage) {
+      bool wentBack = false;
+      try {
+        wentBack =
+            (await _engineChannel.invokeMethod<bool>('goBack')) == true;
+      } catch (_) {}
+      if (!wentBack && mounted) {
+        _goToHomePage();
+      }
+      return;
+    }
+    if (allowExitOnHome) {
+      final now = DateTime.now();
+      if (_lastBackPressAt != null &&
+          now.difference(_lastBackPressAt!) < const Duration(seconds: 2)) {
+        await SystemNavigator.pop();
+      } else {
+        _lastBackPressAt = now;
+        _showCustomToast(
+          tr('Exit Aether', "Aether'den Çık"),
+          tr('Press back again to exit.', 'Çıkmak için geri tuşuna tekrar bas.'),
+          tone: ToastTone.downloadInfo,
+        );
+      }
+    }
   }
 
   String _cleanMenuHost(String url) {
@@ -574,6 +686,9 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
         _strategyId = (settings['strategyId'] as String?) ?? _strategyId;
         _dohProviderId = (settings['dohProviderId'] as String?) ?? _dohProviderId;
         _frequentDomains = rawDomains;
+        _bookmarks = ((data['bookmarks'] as List?) ?? [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
 
         if (rawTabs.isNotEmpty) {
           _tabs = rawTabs;
@@ -603,10 +718,823 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
   Future<void> _persistTabsState() async {
     try {
       await _engineChannel.invokeMethod('saveTabsState', {
-        'tabs': _tabs.map((t) => t.toMap()).toList(),
-        'activeTabIndex': _activeTabIndex,
+        'tabs': _tabs.where((t) => !t.id.startsWith('incognito_')).map((t) => t.toMap()).toList(),
+        'activeTabIndex': _tabs.take(_activeTabIndex).where((t) => !t.id.startsWith('incognito_')).length,
       });
     } catch (_) {}
+  }
+
+  Future<void> _reloadBookmarks() async {
+    try {
+      final rows = await _engineChannel.invokeMethod<List>('getBookmarks');
+      if (rows != null && mounted)
+        setState(() => _bookmarks =
+            rows.map((e) => Map<String, dynamic>.from(e as Map)).toList());
+    } catch (_) {}
+  }
+
+  Future<void> _addBookmark({String? url, String? title}) async {
+    final activeTab = _activeTabIndex < _tabs.length ? _tabs[_activeTabIndex] : null;
+    final defaultUrl = url ??
+        ((activeTab != null && !activeTab.isHomePage) ? activeTab.url : '');
+    final defaultTitle = title ??
+        ((activeTab != null && !activeTab.isHomePage) ? activeTab.title : '');
+    final urlCtrl = TextEditingController(text: defaultUrl);
+    final titleCtrl = TextEditingController(text: defaultTitle);
+    String? errorText;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withOpacity(0.75),
+      builder: (dlgCtx) => StatefulBuilder(
+        builder: (context, setDlgState) => AlertDialog(
+          backgroundColor: AetherColors.consoleBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AetherRadius.lg),
+            side: const BorderSide(color: AetherColors.glassBorder),
+          ),
+          title: Text(
+            tr('Add Quick Access', 'Hızlı Erişim Ekle'),
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: AetherColors.alabasterText,
+            ),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: titleCtrl,
+                style: const TextStyle(
+                  fontSize: 14,
+                  color: AetherColors.alabasterText,
+                ),
+                decoration: InputDecoration(
+                  labelText: tr('Name', 'Ad'),
+                  labelStyle: const TextStyle(color: AetherColors.mutedSlateText),
+                  filled: true,
+                  fillColor: AetherColors.graphiteSurface,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(AetherRadius.md),
+                    borderSide: const BorderSide(color: AetherColors.glassBorder),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: urlCtrl,
+                keyboardType: TextInputType.url,
+                style: const TextStyle(
+                  fontSize: 14,
+                  color: AetherColors.alabasterText,
+                ),
+                decoration: InputDecoration(
+                  labelText: 'URL',
+                  hintText: 'https://...',
+                  hintStyle: const TextStyle(color: AetherColors.subtleText),
+                  labelStyle: const TextStyle(color: AetherColors.mutedSlateText),
+                  filled: true,
+                  fillColor: AetherColors.graphiteSurface,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(AetherRadius.md),
+                    borderSide: const BorderSide(color: AetherColors.glassBorder),
+                  ),
+                ),
+              ),
+              if (errorText != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  errorText!,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AetherColors.terracottaDanger,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: Text(
+                tr('Cancel', 'İptal'),
+                style: const TextStyle(color: AetherColors.mutedSlateText),
+              ),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AetherColors.primaryAction,
+                foregroundColor: AetherColors.primaryActionInk,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(AetherRadius.sm),
+                ),
+              ),
+              onPressed: () {
+                if (urlCtrl.text.trim().isEmpty) {
+                  setDlgState(() => errorText =
+                      tr('Please enter a valid URL.', 'Lütfen geçerli bir URL gir.'));
+                  return;
+                }
+                Navigator.pop(dlgCtx, true);
+              },
+              child: Text(tr('Save', 'Kaydet')),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true && urlCtrl.text.trim().isNotEmpty) {
+      var bookmarkUrl = urlCtrl.text.trim();
+      if (!bookmarkUrl.startsWith('http://') &&
+          !bookmarkUrl.startsWith('https://')) {
+        bookmarkUrl = 'https://$bookmarkUrl';
+      }
+      final raw = await _engineChannel.invokeMethod('saveBookmark', {
+        'url': bookmarkUrl,
+        'title': titleCtrl.text.trim(),
+      });
+      await _reloadBookmarks();
+      final ok = raw is Map ? raw['ok'] == true : true;
+      if (mounted) {
+        _showCustomToast(
+          ok
+              ? tr('Saved to Popular Sites', 'Popüler Sitelere Eklendi')
+              : tr('Invalid URL', 'Geçersiz URL'),
+          ok
+              ? (titleCtrl.text.trim().isNotEmpty
+                  ? titleCtrl.text.trim()
+                  : bookmarkUrl)
+              : tr('Please enter a valid web address.',
+                  'Lütfen geçerli bir web adresi gir.'),
+          tone: ok ? ToastTone.shieldSuccess : ToastTone.securityWarning,
+        );
+      }
+    }
+    urlCtrl.dispose();
+    titleCtrl.dispose();
+  }
+
+  Future<void> _manageBookmarks() async {
+    await _reloadBookmarks();
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AetherColors.consoleBg,
+      barrierColor: Colors.black.withOpacity(0.75),
+      shape: const RoundedRectangleBorder(
+        borderRadius:
+            BorderRadius.vertical(top: Radius.circular(AetherRadius.xl)),
+      ),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (context, refresh) => SafeArea(
+          child: FractionallySizedBox(
+            heightFactor: 0.72,
+            child: Column(
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AetherColors.hairlineStrong,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 14, 14, 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              tr('Popular Sites', 'Popüler Siteler'),
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: AetherColors.alabasterText,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              tr('Drag rows to reorder or remove',
+                                  'Sıralamak için sürükle veya kaldır'),
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: AetherColors.mutedSlateText,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      AetherPressable(
+                        enableHaptics: true,
+                        onTap: () async {
+                          final rows = await _engineChannel
+                              .invokeMethod<List>('resetDefaultBookmarks');
+                          if (rows != null) {
+                            _bookmarks = rows
+                                .map((e) => Map<String, dynamic>.from(e as Map))
+                                .toList();
+                            refresh(() {});
+                          }
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AetherColors.graphiteSurface,
+                            borderRadius:
+                                BorderRadius.circular(AetherRadius.sm),
+                            border: Border.all(color: AetherColors.glassBorder),
+                          ),
+                          child: Text(
+                            tr('Defaults', 'Varsayılan'),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: AetherColors.mutedSlateText,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      AetherPressable(
+                        enableHaptics: true,
+                        onTap: () async {
+                          Navigator.pop(sheetCtx);
+                          await _addBookmark();
+                        },
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: BoxDecoration(
+                            color: AetherColors.primaryAction,
+                            borderRadius:
+                                BorderRadius.circular(AetherRadius.sm),
+                          ),
+                          child: const Icon(
+                            Icons.add_rounded,
+                            size: 18,
+                            color: AetherColors.primaryActionInk,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, color: AetherColors.glassBorder),
+                Expanded(
+                  child: _bookmarks.isEmpty
+                      ? Center(
+                          child: Text(
+                            tr('No sites added yet.', 'Henüz site eklenmedi.'),
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AetherColors.mutedSlateText,
+                            ),
+                          ),
+                        )
+                      : ReorderableListView.builder(
+                          padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
+                          itemCount: _bookmarks.length,
+                          proxyDecorator: (child, index, animation) =>
+                              Material(
+                            color: Colors.transparent,
+                            elevation: 6,
+                            child: child,
+                          ),
+                          onReorder: (oldIndex, newIndex) async {
+                            if (newIndex > oldIndex) newIndex--;
+                            final item = _bookmarks.removeAt(oldIndex);
+                            _bookmarks.insert(newIndex, item);
+                            refresh(() {});
+                            await _engineChannel.invokeMethod('reorderBookmarks', {
+                              'urls': _bookmarks.map((e) => e['url']).toList(),
+                            });
+                          },
+                          itemBuilder: (context, index) {
+                            final item = _bookmarks[index];
+                            final url = (item['url'] as String?) ?? '';
+                            final title = (item['title'] as String?) ?? '';
+                            return Container(
+                              key: ValueKey('bm_$url'),
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AetherColors.graphiteSurface,
+                                borderRadius:
+                                    BorderRadius.circular(AetherRadius.md),
+                                border:
+                                    Border.all(color: AetherColors.glassBorder),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.drag_handle_rounded,
+                                    size: 18,
+                                    color: AetherColors.subtleText,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: AetherColors.alabasterText,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          url,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontSize: 11,
+                                            color: AetherColors.mutedSlateText,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  AetherPressable(
+                                    enableHaptics: true,
+                                    onTap: () async {
+                                      await _engineChannel.invokeMethod(
+                                        'removeBookmark',
+                                        {'url': url},
+                                      );
+                                      refresh(() => _bookmarks.removeAt(index));
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.all(7),
+                                      decoration: BoxDecoration(
+                                        color: AetherColors.terracottaDangerSoft,
+                                        borderRadius: BorderRadius.circular(
+                                            AetherRadius.sm),
+                                      ),
+                                      child: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 16,
+                                        color: AetherColors.terracottaDanger,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await _reloadBookmarks();
+  }
+
+  Future<void> _manageReadingList() async {
+    try {
+      final rows = await _engineChannel.invokeMethod<List>('getReadingList');
+      _readingList =
+          (rows ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    } catch (_) {}
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AetherColors.consoleBg,
+      barrierColor: Colors.black.withOpacity(0.75),
+      shape: const RoundedRectangleBorder(
+        borderRadius:
+            BorderRadius.vertical(top: Radius.circular(AetherRadius.xl)),
+      ),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: FractionallySizedBox(
+            heightFactor: 0.65,
+            child: Column(
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AetherColors.hairlineStrong,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        tr('Reading List', 'Okuma Listesi'),
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: AetherColors.alabasterText,
+                        ),
+                      ),
+                      Text(
+                        '${_readingList.length}',
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 12,
+                          color: AetherColors.mutedSlateText,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, color: AetherColors.glassBorder),
+                Expanded(
+                  child: _readingList.isEmpty
+                      ? Center(
+                          child: Text(
+                            tr('Your reading list is empty.',
+                                'Okuma listen henüz boş.'),
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AetherColors.mutedSlateText,
+                            ),
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
+                          itemCount: _readingList.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 8),
+                          itemBuilder: (context, i) {
+                            final item = _readingList[i];
+                            final url = (item['url'] as String?) ?? '';
+                            final title = (item['title'] as String?) ?? '';
+                            return AetherPressable(
+                              enableHaptics: true,
+                              onTap: () {
+                                Navigator.pop(sheetCtx);
+                                _navigateToUrl(url);
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 13,
+                                  vertical: 11,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AetherColors.graphiteSurface,
+                                  borderRadius:
+                                      BorderRadius.circular(AetherRadius.md),
+                                  border: Border.all(
+                                      color: AetherColors.glassBorder),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.bookmark_added_outlined,
+                                      size: 18,
+                                      color: AetherColors.sageProtected,
+                                    ),
+                                    const SizedBox(width: 11),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: AetherColors.alabasterText,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            url,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontFamily: 'monospace',
+                                              fontSize: 11,
+                                              color:
+                                                  AetherColors.mutedSlateText,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    AetherPressable(
+                                      enableHaptics: true,
+                                      onTap: () async {
+                                        await _engineChannel.invokeMethod(
+                                          'removeFromReadingList',
+                                          {'url': url},
+                                        );
+                                        setSheetState(
+                                            () => _readingList.removeAt(i));
+                                        if (mounted) setState(() {});
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.all(7),
+                                        decoration: BoxDecoration(
+                                          color:
+                                              AetherColors.terracottaDangerSoft,
+                                          borderRadius: BorderRadius.circular(
+                                              AetherRadius.sm),
+                                        ),
+                                        child: const Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 16,
+                                          color: AetherColors.terracottaDanger,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openBrowserTools() async {
+    final bool onWebPage = !_isHomePage &&
+        _activeTabIndex < _tabs.length &&
+        _tabs[_activeTabIndex].url.isNotEmpty;
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AetherColors.consoleBg,
+      barrierColor: Colors.black.withOpacity(0.75),
+      shape: const RoundedRectangleBorder(
+        borderRadius:
+            BorderRadius.vertical(top: Radius.circular(AetherRadius.xl)),
+      ),
+      builder: (sheetCtx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+          ),
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: AetherColors.hairlineStrong,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  tr('Browser Tools', 'Tarayıcı Araçları'),
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: AetherColors.alabasterText,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (onWebPage) ...[
+                  _buildToolSheetRow(
+                    icon: Icons.search_rounded,
+                    label: tr('Find in page', 'Sayfada bul'),
+                    onTap: () => Navigator.pop(sheetCtx, 'find'),
+                  ),
+                  const SizedBox(height: 8),
+                  _buildToolSheetRow(
+                    icon: _desktopMode
+                        ? Icons.phone_android_rounded
+                        : Icons.desktop_windows_outlined,
+                    label: _desktopMode
+                        ? tr('Mobile site', 'Mobil site')
+                        : tr('Desktop site', 'Masaüstü sitesi'),
+                    isActive: _desktopMode,
+                    onTap: () => Navigator.pop(sheetCtx, 'desktop'),
+                  ),
+                  const SizedBox(height: 8),
+                  _buildToolSheetRow(
+                    icon: Icons.chrome_reader_mode_outlined,
+                    label: _readerMode
+                        ? tr('Exit reader mode', 'Okuyucu modundan çık')
+                        : tr('Reader mode', 'Okuyucu modu'),
+                    isActive: _readerMode,
+                    onTap: () => Navigator.pop(sheetCtx, 'reader'),
+                  ),
+                  const SizedBox(height: 8),
+                  if (!_isIncognitoTab) ...[
+                    _buildToolSheetRow(
+                      icon: Icons.bookmark_add_outlined,
+                      label: tr('Save to Popular sites', 'Popüler sitelere ekle'),
+                      onTap: () => Navigator.pop(sheetCtx, 'bookmark'),
+                    ),
+                    const SizedBox(height: 8),
+                    _buildToolSheetRow(
+                      icon: Icons.menu_book_outlined,
+                      label: tr('Save to reading list', 'Okuma listesine ekle'),
+                      onTap: () => Navigator.pop(sheetCtx, 'reading'),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                ],
+                _buildToolSheetRow(
+                  icon: Icons.visibility_off_outlined,
+                  label: tr('New private tab', 'Yeni gizli sekme'),
+                  isAccent: true,
+                  onTap: () => Navigator.pop(sheetCtx, 'private'),
+                ),
+                const SizedBox(height: 8),
+                _buildToolSheetRow(
+                  icon: Icons.bookmarks_outlined,
+                  label: tr('Open reading list', 'Okuma listesini aç'),
+                  onTap: () => Navigator.pop(sheetCtx, 'reading_list'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'find') {
+      if (!onWebPage) return;
+      setState(() {
+        _isFindBarOpen = true;
+        _findActiveMatch = 0;
+        _findTotalMatches = 0;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _findFocusNode.requestFocus();
+      });
+    } else if (action == 'desktop') {
+      if (!onWebPage) return;
+      _desktopMode = !_desktopMode;
+      if (_activeTabIndex < _tabs.length) {
+        final id = _tabs[_activeTabIndex].id;
+        if (_desktopMode) {
+          _desktopTabIds.add(id);
+        } else {
+          _desktopTabIds.remove(id);
+        }
+      }
+      await _engineChannel
+          .invokeMethod('setDesktopMode', {'enabled': _desktopMode});
+      setState(() {});
+    } else if (action == 'reader') {
+      if (!onWebPage) return;
+      final res = await _engineChannel.invokeMethod<bool>('toggleReaderMode');
+      final active = res == true;
+      _readerMode = active;
+      if (_activeTabIndex < _tabs.length) {
+        final id = _tabs[_activeTabIndex].id;
+        if (active) {
+          _readerTabIds.add(id);
+        } else {
+          _readerTabIds.remove(id);
+        }
+      }
+      if (mounted) setState(() {});
+    } else if (action == 'bookmark') {
+      await _addBookmark();
+    } else if (action == 'reading') {
+      if (!onWebPage || _activeTabIndex >= _tabs.length) return;
+      final tab = _tabs[_activeTabIndex];
+      final res = await _engineChannel.invokeMethod('saveToReadingList', {
+        'url': tab.url,
+        'title': tab.title,
+      });
+      final ok = res is Map ? res['ok'] == true : true;
+      if (ok) {
+        _showCustomToast(
+          tr('Saved for later', 'Okumak için kaydedildi'),
+          tab.title,
+          tone: ToastTone.shieldSuccess,
+        );
+      }
+    } else if (action == 'reading_list') {
+      await _manageReadingList();
+    } else if (action == 'private') {
+      _addNewIncognitoTab();
+    }
+  }
+
+  Widget _buildToolSheetRow({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool isActive = false,
+    bool isAccent = false,
+  }) {
+    return AetherPressable(
+      enableHaptics: true,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+        decoration: BoxDecoration(
+          color: isActive
+              ? AetherColors.sageProtectedSoft
+              : AetherColors.graphiteSurface,
+          borderRadius: BorderRadius.circular(AetherRadius.md),
+          border: Border.all(
+            color: (isActive || isAccent)
+                ? AetherColors.sageProtected.withOpacity(0.45)
+                : AetherColors.glassBorder,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color: (isActive || isAccent)
+                  ? AetherColors.sageProtected
+                  : AetherColors.alabasterText,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: AetherColors.alabasterText,
+                ),
+              ),
+            ),
+            Icon(
+              isActive ? Icons.check_circle_rounded : Icons.chevron_right_rounded,
+              size: 18,
+              color: isActive
+                  ? AetherColors.sageProtected
+                  : AetherColors.subtleText,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _addNewIncognitoTab() {
+    final tab = BrowserTab(
+        id: 'incognito_${DateTime.now().millisecondsSinceEpoch}',
+        url: '',
+        title: tr('Private tab', 'Gizli sekme'),
+        isHomePage: true);
+    setState(() {
+      _tabs.add(tab);
+      _activeTabIndex = _tabs.length - 1;
+      _isHomePage = true;
+      _desktopMode = false;
+      _readerMode = false;
+      _isFindBarOpen = false;
+      _findController.clear();
+      _findActiveMatch = 0;
+      _findTotalMatches = 0;
+      _lastKnownServerUrl = '';
+      _urlController.clear();
+      _isTabsScreenOpen = false;
+    });
+    _activateNativeTab(tab);
+    _syncNativeWebViewVisibility();
+    _persistTabsState();
   }
 
   Future<void> _removeFrequentDomain(String host) async {
@@ -632,11 +1560,14 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     _telemetryTimer?.cancel();
     _toastTimer?.cancel();
     _debounceTimer?.cancel();
+    _bootstrapFallbackTimer?.cancel();
     _gestureHudTimer?.cancel();
     _doubleTapSeekTimer?.cancel();
     _pulseController.dispose();
     _urlController.dispose();
     _urlFocusNode.dispose();
+    _findController.dispose();
+    _findFocusNode.dispose();
     super.dispose();
   }
 
@@ -664,6 +1595,23 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
         _blockApk = map['blockApk'] != false;
         _usedHeapMb = (map['usedHeapMb'] as num?)?.toInt() ?? 24;
         _progress = (map['progress'] as num?)?.toInt() ?? 100;
+        final curActiveId = _activeTabIndex < _tabs.length ? _tabs[_activeTabIndex].id : '';
+        if (map['isDesktopModeActive'] is bool) {
+          final dm = map['isDesktopModeActive'] == true;
+          _desktopMode = dm;
+          if (curActiveId.isNotEmpty) {
+            if (dm) _desktopTabIds.add(curActiveId);
+            else _desktopTabIds.remove(curActiveId);
+          }
+        }
+        if (map['isReaderModeActive'] is bool) {
+          final rm = map['isReaderModeActive'] == true;
+          _readerMode = rm;
+          if (curActiveId.isNotEmpty) {
+            if (rm) _readerTabIds.add(curActiveId);
+            else _readerTabIds.remove(curActiveId);
+          }
+        }
 
         // Sync Active Video (Only true playing videos with dimensions & duration)
         final newActive = map['activeVideo'] != null
@@ -800,12 +1748,17 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     if (_isCinemaModeActive) {
       _exitCinemaMode();
     }
+    if (_isFindBarOpen) {
+      _closeFindBar();
+    }
     setState(() {
       _isHomePage = true;
+      _readerMode = false;
       _urlController.clear();
       _lastKnownServerUrl = '';
       _suggestions = [];
       if (_activeTabIndex < _tabs.length) {
+        _readerTabIds.remove(_tabs[_activeTabIndex].id);
         _tabs[_activeTabIndex].isHomePage = true;
         _tabs[_activeTabIndex].url = '';
         _tabs[_activeTabIndex].title = tr('New Tab', 'Yeni Sekme');
@@ -893,6 +1846,9 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     if (_isCinemaModeActive) {
       await _exitCinemaMode();
     }
+    if (_isFindBarOpen) {
+      _closeFindBar();
+    }
 
     setState(() {
       _isHomePage = false;
@@ -906,6 +1862,9 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     _syncNativeWebViewVisibility();
 
     final activeTab = _activeTabIndex < _tabs.length ? _tabs[_activeTabIndex] : null;
+    if (activeTab != null && _readerTabIds.remove(activeTab.id)) {
+      _readerMode = false;
+    }
     try {
       final normalized = await _engineChannel.invokeMethod<String>(
         'loadUrl',
@@ -946,6 +1905,12 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     setState(() {
       _tabs.add(newTab);
       _activeTabIndex = _tabs.length - 1;
+      _desktopMode = false;
+      _readerMode = false;
+      _isFindBarOpen = false;
+      _findController.clear();
+      _findActiveMatch = 0;
+      _findTotalMatches = 0;
       _dismissedMediaForCurrentPage = false;
       _isHomePage = isHome;
       _lastKnownServerUrl = isHome ? '' : (targetUrl);
@@ -1000,8 +1965,13 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     tab.lastAccessedMs = DateTime.now().millisecondsSinceEpoch;
     final nextHome = tab.isHomePage || tab.url.isEmpty;
     tab.isHomePage = nextHome;
+    if (_isFindBarOpen) {
+      _closeFindBar();
+    }
     setState(() {
       _activeTabIndex = index;
+      _desktopMode = _desktopTabIds.contains(tab.id);
+      _readerMode = _readerTabIds.contains(tab.id);
       if (closeTabsGrid) {
         _isTabsScreenOpen = false;
       }
@@ -1022,6 +1992,9 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
   }
 
   void _closeTab(int index) {
+    if (_isFindBarOpen) {
+      _closeFindBar();
+    }
     if (_tabs.length <= 1) {
       final oldId = _tabs[0].id;
       _tabPreviews.remove(oldId);
@@ -1035,6 +2008,10 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
       setState(() {
         _tabs[0] = fresh;
         _activeTabIndex = 0;
+        _desktopTabIds.remove(oldId);
+        _readerTabIds.remove(oldId);
+        _desktopMode = false;
+        _readerMode = false;
         _isHomePage = true;
         _lastKnownServerUrl = '';
         _dismissedMediaForCurrentPage = false;
@@ -1048,6 +2025,8 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     }
 
     final removed = _tabs[index];
+    _desktopTabIds.remove(removed.id);
+    _readerTabIds.remove(removed.id);
     _tabPreviews.remove(removed.id);
     _engineChannel.invokeMethod('closeTab', {'tabId': removed.id});
 
@@ -1059,6 +2038,8 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
         _activeTabIndex--;
       }
       final cur = _tabs[_activeTabIndex];
+      _desktopMode = _desktopTabIds.contains(cur.id);
+      _readerMode = _readerTabIds.contains(cur.id);
       cur.lastAccessedMs = DateTime.now().millisecondsSinceEpoch;
       _isHomePage = cur.isHomePage || cur.url.isEmpty;
       _lastKnownServerUrl = _isHomePage ? '' : cur.url;
@@ -1072,8 +2053,13 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
   }
 
   void _closeAllTabs() {
+    if (_isFindBarOpen) {
+      _closeFindBar();
+    }
     _engineChannel.invokeMethod('closeAllTabs');
     _tabPreviews.clear();
+    _desktopTabIds.clear();
+    _readerTabIds.clear();
     final fresh = BrowserTab(
       id: 'tab_${DateTime.now().millisecondsSinceEpoch}',
       url: '',
@@ -1083,6 +2069,8 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     setState(() {
       _tabs = [fresh];
       _activeTabIndex = 0;
+      _desktopMode = false;
+      _readerMode = false;
       _isHomePage = true;
       _lastKnownServerUrl = '';
       _dismissedMediaForCurrentPage = false;
@@ -2956,6 +3944,110 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     );
   }
 
+  Widget _buildFloatingFindBar() {
+    final counterLabel = _findTotalMatches > 0
+        ? '${_findActiveMatch + 1}/$_findTotalMatches'
+        : '0/0';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: AetherColors.graphiteSurface,
+        borderRadius: BorderRadius.circular(AetherRadius.md),
+        border: Border.all(color: AetherColors.hairlineStrong),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.search_rounded,
+            size: 16,
+            color: AetherColors.mutedSlateText,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: _findController,
+              focusNode: _findFocusNode,
+              maxLines: 1,
+              style: const TextStyle(
+                fontSize: 13.5,
+                color: AetherColors.alabasterText,
+              ),
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                border: InputBorder.none,
+                hintText: tr('Find in page...', 'Sayfada ara...'),
+                hintStyle: const TextStyle(
+                  fontSize: 13.5,
+                  color: AetherColors.subtleText,
+                ),
+              ),
+              textInputAction: TextInputAction.search,
+              onChanged: (q) {
+                if (q.trim().isEmpty) {
+                  setState(() {
+                    _findActiveMatch = 0;
+                    _findTotalMatches = 0;
+                  });
+                }
+                _engineChannel.invokeMethod('findInPage', {'query': q});
+              },
+              onSubmitted: (_) {
+                _engineChannel.invokeMethod('findNext', {'forward': true});
+              },
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            counterLabel,
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 11.5,
+              color: AetherColors.mutedSlateText,
+            ),
+          ),
+          const SizedBox(width: 6),
+          AetherPressable(
+            onTap: () =>
+                _engineChannel.invokeMethod('findNext', {'forward': false}),
+            child: const Padding(
+              padding: EdgeInsets.all(6),
+              child: Icon(
+                Icons.keyboard_arrow_up_rounded,
+                size: 19,
+                color: AetherColors.alabasterText,
+              ),
+            ),
+          ),
+          AetherPressable(
+            onTap: () =>
+                _engineChannel.invokeMethod('findNext', {'forward': true}),
+            child: const Padding(
+              padding: EdgeInsets.all(6),
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 19,
+                color: AetherColors.alabasterText,
+              ),
+            ),
+          ),
+          AetherPressable(
+            onTap: _closeFindBar,
+            child: const Padding(
+              padding: EdgeInsets.all(6),
+              child: Icon(
+                Icons.close_rounded,
+                size: 17,
+                color: AetherColors.mutedSlateText,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildHybridWebView() {
     const String viewType = 'com.aether.browser/webview';
     return PlatformViewLink(
@@ -2987,14 +4079,10 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: !_isTabsScreenOpen && !_isCinemaModeActive,
+      canPop: false,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) {
-          if (_isCinemaModeActive) {
-            _exitCinemaMode();
-          } else if (_isTabsScreenOpen) {
-            _closeTabsScreen();
-          }
+          _handleInAppBack(allowExitOnHome: true);
         }
       },
       child: Scaffold(
@@ -3055,6 +4143,9 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                                   onRemoveFrequentDomain:
                                       _removeFrequentDomain,
                                   onOpenSettings: _openSettingsScreen,
+                                  bookmarks: _bookmarks,
+                                  onAddBookmark: () => _addBookmark(),
+                                  onManageBookmarks: _manageBookmarks,
                                 ),
                               ),
 
@@ -3112,6 +4203,14 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
+                                // Floating Find-in-Page Bar
+                                AnimatedSwitcher(
+                                  duration: const Duration(milliseconds: 180),
+                                  child: (_isFindBarOpen && !_isHomePage)
+                                      ? _buildFloatingFindBar()
+                                      : const SizedBox.shrink(),
+                                ),
+
                                 // Floating Live Search Suggestions
                                 if (_suggestions.isNotEmpty &&
                                     _urlFocusNode.hasFocus)
@@ -3148,14 +4247,18 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                                             horizontal: 2,
                                           ),
                                           child: Tooltip(
-                                            message: _isSystemVpnActive
-                                                ? tr('Device-wide encrypted tunnel active',
-                                                    'Sistem geneli şifreli tünel aktif')
-                                                : tr('Browser connection protected',
-                                                    'Tarayıcı bağlantısı şifreli'),
+                                            message: _isIncognitoTab
+                                                ? tr('Private tab', 'Gizli sekme')
+                                                : _isSystemVpnActive
+                                                    ? tr('Device-wide encrypted tunnel active',
+                                                        'Sistem geneli şifreli tünel aktif')
+                                                    : tr('Browser connection protected',
+                                                        'Tarayıcı bağlantısı şifreli'),
                                             child: Icon(
-                                              _isHomePage
-                                                  ? Icons.search_rounded
+                                              _isIncognitoTab
+                                                  ? Icons.visibility_off_outlined
+                                                  : _isHomePage
+                                                      ? Icons.search_rounded
                                                   : (_isSystemVpnActive
                                                       ? Icons.verified_user_outlined
                                                       : Icons.lock_outline_rounded),
@@ -3251,13 +4354,8 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                                         AetherDockButton(
                                           icon: Icons.arrow_back_ios_new_rounded,
                                           tooltip: tr('Back', 'Geri'),
-                                          onTap: () {
-                                            _urlFocusNode.unfocus();
-                                            if (_isCinemaModeActive) {
-                                              _exitCinemaMode();
-                                            }
-                                            _engineChannel.invokeMethod('goBack');
-                                          },
+                                          onTap: () =>
+                                              _handleInAppBack(allowExitOnHome: false),
                                         ),
                                         AetherDockButton(
                                           icon: _isHomePage
@@ -3272,6 +4370,11 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                                           averageProgress: avgProgress,
                                           hasFailed: hasFailedDl,
                                           onTap: _openDownloadsScreen,
+                                        ),
+                                        AetherDockButton(
+                                          icon: Icons.more_horiz_rounded,
+                                          tooltip: tr('Browser tools', 'Tarayıcı araçları'),
+                                          onTap: _openBrowserTools,
                                         ),
                                         AetherDockButton(
                                           icon: Icons.settings_outlined,
@@ -3331,6 +4434,7 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                                 onNewTab: () {
                                   _addNewTab();
                                 },
+                                onNewIncognitoTab: _addNewIncognitoTab,
                                 onCloseAll: () {
                                   _closeAllTabs();
                                 },

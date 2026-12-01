@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -52,6 +53,8 @@ class AetherVaultManager(private val appContext: Context) {
         private const val KEY_PASSWORD_HASH = "password_hash_b64"
         private const val KEY_FAILED_ATTEMPTS = "failed_attempts"
         private const val KEY_LOCKOUT_UNTIL = "lockout_until_ms"
+        private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
+        private const val KEY_AUTO_LOCK_SEC = "auto_lock_sec"
 
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "aether_vault_aes256_v1"
@@ -60,6 +63,7 @@ class AetherVaultManager(private val appContext: Context) {
         private const val CHUNK_SIZE = 65_536
         private const val GCM_TAG_BITS = 128
         private const val PBKDF2_ITERATIONS = 120_000
+        private const val MAX_SHARED_IMPORT_BYTES = 2L * 1024L * 1024L * 1024L
     }
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -121,6 +125,20 @@ class AetherVaultManager(private val appContext: Context) {
 
     fun isPasswordEnabled(): Boolean = prefs.getBoolean(KEY_PASSWORD_ENABLED, false)
 
+    fun isBiometricEnabled(): Boolean =
+        isPasswordEnabled() && prefs.getBoolean(KEY_BIOMETRIC_ENABLED, false)
+
+    fun setBiometricEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BIOMETRIC_ENABLED, enabled && isPasswordEnabled()).apply()
+    }
+
+    fun getAutoLockSeconds(): Int = prefs.getInt(KEY_AUTO_LOCK_SEC, 60)
+
+    fun setAutoLockSeconds(seconds: Int) {
+        val normalized = if (seconds in listOf(-1, 0, 60, 300)) seconds else 60
+        prefs.edit().putInt(KEY_AUTO_LOCK_SEC, normalized).apply()
+    }
+
     fun getLockoutRemainingSec(): Int {
         val until = prefs.getLong(KEY_LOCKOUT_UNTIL, 0L)
         val diff = until - System.currentTimeMillis()
@@ -163,6 +181,7 @@ class AetherVaultManager(private val appContext: Context) {
             if (!ok) return Pair(false, msg)
             prefs.edit()
                 .putBoolean(KEY_PASSWORD_ENABLED, false)
+                .putBoolean(KEY_BIOMETRIC_ENABLED, false)
                 .remove(KEY_PASSWORD_SALT)
                 .remove(KEY_PASSWORD_HASH)
                 .putInt(KEY_FAILED_ATTEMPTS, 0)
@@ -219,6 +238,8 @@ class AetherVaultManager(private val appContext: Context) {
         val totalBytes = files.sumOf { (it["sizeBytes"] as? Number)?.toLong() ?: 0L }
         return mapOf(
             "isPasswordEnabled" to isPasswordEnabled(),
+            "isBiometricEnabled" to isBiometricEnabled(),
+            "autoLockSeconds" to getAutoLockSeconds(),
             "fileCount" to files.size,
             "totalSizeBytes" to totalBytes,
             "lockoutRemainingSec" to getLockoutRemainingSec()
@@ -587,6 +608,108 @@ class AetherVaultManager(private val appContext: Context) {
         } catch (_: Exception) {
             previewFile.delete()
             return null
+        }
+    }
+
+    fun importSharedUriToVault(uri: Uri): Pair<Boolean, String> {
+        val tr = isTr()
+        if (uri.scheme?.lowercase() != "content") {
+            return Pair(
+                false,
+                if (tr) "Yalnızca sistem paylaşım (content://) medyaları içe aktarılabilir."
+                else "Only system share (content://) media can be imported."
+            )
+        }
+        val resolver = appContext.contentResolver
+        val rawMime = resolver.getType(uri)?.trim()?.lowercase() ?: ""
+        var queriedName: String? = null
+        var queriedSize: Long = -1L
+        runCatching {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) queriedName = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) queriedSize = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+
+        if (queriedSize > MAX_SHARED_IMPORT_BYTES) {
+            return Pair(
+                false,
+                if (tr) "Paylaşılan dosya boyut sınırını (2 GB) aşıyor."
+                else "Shared file exceeds size limit (2 GB)."
+            )
+        }
+
+        val defaultExt = when {
+            rawMime.contains("png") -> "png"
+            rawMime.contains("webp") -> "webp"
+            rawMime.startsWith("image/") -> "jpg"
+            rawMime.contains("webm") -> "webm"
+            else -> "mp4"
+        }
+        val rawDisplay = (queriedName?.trim()?.takeIf { it.isNotBlank() }
+            ?: "shared_${System.currentTimeMillis() % 100000}.$defaultExt")
+        val sanitizedDisplay = rawDisplay.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64)
+            .ifBlank { "shared_${System.currentTimeMillis() % 100000}.$defaultExt" }
+        val finalDisplayName = if (sanitizedDisplay.contains('.')) sanitizedDisplay else "$sanitizedDisplay.$defaultExt"
+        val safeMime = normalizeMediaMimeType(rawMime, finalDisplayName)
+
+        if (!safeMime.startsWith("image/") && !safeMime.startsWith("video/")) {
+            return Pair(
+                false,
+                if (tr) "Gizli Kasa'ya yalnızca fotoğraf ve video aktarılabilir."
+                else "Only photos and videos can be imported into Private Vault."
+            )
+        }
+
+        val tempFile = File(stagingCacheDir, "share_${System.currentTimeMillis()}_${finalDisplayName.take(24)}")
+        return try {
+            val inputStream = resolver.openInputStream(uri)
+                ?: return Pair(false, if (tr) "Paylaşılan medya okunamadı." else "Unable to read shared media.")
+            var copied = 0L
+            inputStream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        copied += read
+                        if (copied > MAX_SHARED_IMPORT_BYTES) {
+                            throw IllegalStateException(
+                                if (tr) "Dosya 2 GB sınırını aşıyor." else "File exceeds 2 GB limit."
+                            )
+                        }
+                        output.write(buf, 0, read)
+                    }
+                    output.flush()
+                }
+            }
+            if (copied <= 0L) {
+                return Pair(false, if (tr) "Paylaşılan medya boş." else "Shared media is empty.")
+            }
+            encryptFileIntoVault(tempFile, finalDisplayName, safeMime)
+            Pair(
+                true,
+                if (tr) "$finalDisplayName Gizli Kasa'ya şifrelenerek eklendi."
+                else "$finalDisplayName encrypted and added to Private Vault."
+            )
+        } catch (e: Exception) {
+            Pair(
+                false,
+                if (tr) "Kasaya aktarılamadı: ${e.localizedMessage ?: "Hata"}"
+                else "Could not import to Vault: ${e.localizedMessage ?: "Error"}"
+            )
+        } finally {
+            tempFile.delete()
         }
     }
 

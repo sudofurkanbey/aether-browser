@@ -12,6 +12,7 @@ class AetherTabsGridScreen extends StatelessWidget {
   final Function(int) onSelectTab;
   final Function(int) onCloseTab;
   final VoidCallback onNewTab;
+  final VoidCallback? onNewIncognitoTab;
   final VoidCallback onCloseAll;
   final VoidCallback onCloseView;
   final VoidCallback onOpenSettings;
@@ -24,6 +25,7 @@ class AetherTabsGridScreen extends StatelessWidget {
     required this.onSelectTab,
     required this.onCloseTab,
     required this.onNewTab,
+    this.onNewIncognitoTab,
     required this.onCloseAll,
     required this.onCloseView,
     required this.onOpenSettings,
@@ -165,6 +167,7 @@ class AetherTabsGridScreen extends StatelessWidget {
                         itemBuilder: (context, index) {
                           final tab = tabs[index];
                           final isActive = index == activeTabIndex;
+                          final isIncognito = tab.id.startsWith('incognito_');
                           final host = _cleanHost(tab.url);
 
                           return Dismissible(
@@ -220,8 +223,13 @@ class AetherTabsGridScreen extends StatelessWidget {
                                   ),
                                   border: Border.all(
                                     color: isActive
-                                        ? AetherColors.alabasterText
-                                        : AetherColors.glassBorder,
+                                        ? (isIncognito
+                                            ? AetherColors.sageProtected
+                                            : AetherColors.alabasterText)
+                                        : (isIncognito
+                                            ? AetherColors.sageProtected
+                                                .withOpacity(0.42)
+                                            : AetherColors.glassBorder),
                                     width: isActive ? 1.5 : 1.0,
                                   ),
                                 ),
@@ -239,9 +247,11 @@ class AetherTabsGridScreen extends StatelessWidget {
                                           horizontal: 10,
                                           vertical: 9,
                                         ),
-                                        decoration: const BoxDecoration(
-                                          color: AetherColors.elevatedCard,
-                                          border: Border(
+                                        decoration: BoxDecoration(
+                                          color: isIncognito
+                                              ? AetherColors.sageProtectedSoft
+                                              : AetherColors.elevatedCard,
+                                          border: const Border(
                                             bottom: BorderSide(
                                               color: AetherColors.glassBorder,
                                             ),
@@ -250,13 +260,19 @@ class AetherTabsGridScreen extends StatelessWidget {
                                         child: Row(
                                           children: [
                                             Icon(
-                                              tab.isHomePage
-                                                  ? Icons.home_outlined
-                                                  : Icons.public_rounded,
+                                              isIncognito
+                                                  ? Icons.visibility_off_outlined
+                                                  : tab.isHomePage
+                                                      ? Icons.home_outlined
+                                                      : Icons.public_rounded,
                                               size: 14,
-                                              color: isActive
-                                                  ? AetherColors.alabasterText
-                                                  : AetherColors.mutedSlateText,
+                                              color: isIncognito
+                                                  ? AetherColors.sageProtected
+                                                  : isActive
+                                                      ? AetherColors
+                                                          .alabasterText
+                                                      : AetherColors
+                                                          .mutedSlateText,
                                             ),
                                             const SizedBox(width: 6),
                                             Expanded(
@@ -274,6 +290,32 @@ class AetherTabsGridScreen extends StatelessWidget {
                                                 ),
                                               ),
                                             ),
+                                            if (isIncognito) ...[
+                                              const SizedBox(width: 4),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 5,
+                                                  vertical: 1.5,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: AetherColors
+                                                      .sageProtected
+                                                      .withOpacity(0.18),
+                                                  borderRadius:
+                                                      BorderRadius.circular(5),
+                                                ),
+                                                child: Text(
+                                                  tr('Private', 'Gizli'),
+                                                  style: const TextStyle(
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: AetherColors
+                                                        .sageProtected,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
                                             const SizedBox(width: 4),
                                             AetherPressable(
                                               onTap: () => onCloseTab(index),
@@ -296,7 +338,9 @@ class AetherTabsGridScreen extends StatelessWidget {
                                         child: _buildTabPreviewBody(
                                           tab: tab,
                                           host: host,
-                                          previewB64: tabPreviews[tab.id],
+                                          previewB64: isIncognito
+                                              ? null
+                                              : tabPreviews[tab.id],
                                         ),
                                       ),
 
@@ -327,43 +371,90 @@ class AetherTabsGridScreen extends StatelessWidget {
                     },
                   ),
 
-                  // Bottom Floating Primary Action Button (Warm Bone Solid)
+                  // Bottom Floating Action Buttons (New tab + New private tab)
                   Positioned(
                     left: 0,
                     right: 0,
                     bottom: 20,
                     child: Center(
-                      child: AetherPressable(
-                        enableHaptics: true,
-                        onTap: onNewTab,
-                        child: Container(
-                          height: 44,
-                          padding: const EdgeInsets.symmetric(horizontal: 22),
-                          decoration: BoxDecoration(
-                            color: AetherColors.primaryAction,
-                            borderRadius:
-                                BorderRadius.circular(AetherRadius.xl),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.add_rounded,
-                                size: 18,
-                                color: AetherColors.primaryActionInk,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          AetherPressable(
+                            enableHaptics: true,
+                            onTap: onNewTab,
+                            child: Container(
+                              height: 44,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 20),
+                              decoration: BoxDecoration(
+                                color: AetherColors.primaryAction,
+                                borderRadius:
+                                    BorderRadius.circular(AetherRadius.xl),
                               ),
-                              const SizedBox(width: 6),
-                              Text(
-                                tr('New tab', 'Yeni sekme'),
-                                style: const TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                  color: AetherColors.primaryActionInk,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.add_rounded,
+                                    size: 18,
+                                    color: AetherColors.primaryActionInk,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    tr('New tab', 'Yeni sekme'),
+                                    style: const TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: AetherColors.primaryActionInk,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (onNewIncognitoTab != null) ...[
+                            const SizedBox(width: 10),
+                            AetherPressable(
+                              enableHaptics: true,
+                              onTap: onNewIncognitoTab!,
+                              child: Container(
+                                height: 44,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AetherColors.consoleBg,
+                                  borderRadius:
+                                      BorderRadius.circular(AetherRadius.xl),
+                                  border: Border.all(
+                                    color: AetherColors.sageProtected
+                                        .withOpacity(0.55),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      Icons.visibility_off_outlined,
+                                      size: 17,
+                                      color: AetherColors.sageProtected,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      tr('Private', 'Gizli'),
+                                      style: const TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: AetherColors.alabasterText,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
-                          ),
-                        ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                   ),
@@ -430,13 +521,23 @@ class AetherTabsGridScreen extends StatelessWidget {
   }
 
   Widget _buildFallbackPreview(BrowserTab tab, String host) {
+    final isIncognito = tab.id.startsWith('incognito_');
     return Container(
       padding: const EdgeInsets.all(14),
       color: AetherColors.obsidianBg,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          if (tab.isHomePage)
+          if (isIncognito)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Icon(
+                Icons.visibility_off_outlined,
+                size: 24,
+                color: AetherColors.sageProtected,
+              ),
+            )
+          else if (tab.isHomePage)
             const Padding(
               padding: EdgeInsets.only(bottom: 8),
               child: Icon(

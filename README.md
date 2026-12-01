@@ -24,14 +24,19 @@ Pre-built release APKs are published on the [GitHub Releases](https://github.com
 ## Key Features
 
 - **100% On-Device DPI Fragmentation & DoH**: Bypass ISP DNS hijacking and TLS SNI inspection locally (`adaptive_sni`, `aggressive_micro`, `passive_doh` modes) with Quick Settings Tile and Home Screen Widget support.
-- **Resilient Zero-Permission Media & HLS Downloader (`ScopedDownloadManager`)**:
+- **Resilient Zero-Permission Media & HLS Downloader (`ScopedDownloadManager` + `HlsMp4Remuxer`)**:
   - Sniffs `.mp4`, `.webm`, `.m3u8` (including master playlists, disguised manifests, `AES-128` encrypted segments, and fMP4 `#EXT-X-MAP`), and JSON media endpoints.
-  - Proxy-first fetch profiles with automatic header adaptation, multi-chunk HTTP range resume, and in-page Chromium WebView fallback (`AES-CBC` WebCrypto + `fetchSmart` retry).
+  - Supports instant **Cancel**, **Pause / Resume** (HTTP `Range: bytes=N-` and HLS segment-level resume on interrupted downloads), and **lossless `.ts` → `.mp4` remuxing** via Android's built-in `MediaExtractor` + `MediaMuxer` (zero FFmpeg bloat, with automatic `.ts` fallback for incompatible streams).
+  - Proxy-first fetch profiles with automatic header adaptation, multi-chunk HTTP range recovery, and in-page Chromium WebView fallback (`AES-CBC` WebCrypto + `fetchSmart` retry).
   - Writes directly to `MediaStore.Downloads` (`Download/Aether/`) with **zero storage permissions requested**.
 - **Hardware-Backed Encrypted Vault (`AetherVaultManager`)**:
   - Dedicated **Normal** (public `Download/Aether/`) and **Private Vault** folders with visual thumbnail grids.
   - Private files and their thumbnails (`.thumb`) are encrypted with `AndroidKeyStore` **AES-256-GCM** inside app-private `.nomedia` storage, invisible to Android MediaStore/Gallery.
-  - Optional **PBKDF2-HMAC-SHA256** (120,000 iterations) PIN lock with brute-force lockout protection and keyboard incognito flags.
+  - Optional **PBKDF2-HMAC-SHA256** (120,000 iterations) PIN lock with brute-force lockout protection, **Biometric Unlock (`BiometricPrompt` — fingerprint/face)**, configurable **background auto-lock timeout** (`Immediate`, `1 min`, `5 min`, `Off`), and **Android Share Sheet import** (`Share -> Aether Secret Vault` for `image/*` & `video/*` with zero storage permissions).
+- **Everyday Browser Experience & Incognito Isolation**:
+  - Customizable SQLite **Popular Sites** (add, remove, drag-to-reorder, restore defaults) & **Reading List**.
+  - **Private / Incognito Tabs** using `androidx.webkit` `ProfileStore` isolation (zero history/domain tracking and zero RAM tab preview snapshots).
+  - Floating **Find in Page** bar with live match counter & prev/next navigation, **Desktop Site Mode** (preserving hardened Chrome 128 User-Agent), dark **Obsidian & Warm Bone Reader Mode**, and proper **Android system back-button** in-app navigation (with double-back exit guard on home).
 - **Unified Cinema Player (In-Site & Local Downloads)**:
   - Built-in native hardware `MediaPlayer` + `TextureView` (`AetherLocalVideoPlayer`) and full-screen HTML5 Cinema bridge.
   - Tactile gesture resistance (dead-zone protection + edge exclusion) to prevent accidental changes: double-tap `±10s` seek, left/right damped vertical swipe for brightness & volume, horizontal swipe-hold speed boost (`1.5x–3.0x`), and long-press `2.0x`.
@@ -48,16 +53,16 @@ Pre-built release APKs are published on the [GitHub Releases](https://github.com
 ## Architecture Overview
 
 - `lib/` — Flutter UI (`Obsidian & Warm Bone` design system):
-  - `lib/main.dart` — Browser shell, multi-tab omnibox with fast autocomplete, anchored floating card long-press menu, and web cinema overlay.
+  - `lib/main.dart` — Browser shell, multi-tab omnibox with fast autocomplete, floating Find-in-Page bar, anchored floating card long-press menu, web cinema overlay, and system back navigation.
   - `lib/ui/aether_i18n.dart` — Lightweight reactive EN/TR localization helper.
-  - `lib/ui/aether_downloads_screen.dart` — Dual-folder visual media card grid, Vault PIN lock UI, and move/export workflow.
+  - `lib/ui/aether_downloads_screen.dart` — Dual-folder visual media card grid, Vault PIN + Biometric lock & auto-lock UI, pause/resume/cancel download controls, and move/export workflow.
   - `lib/ui/aether_local_player_screen.dart` — Built-in video player & zoomable image viewer for Normal and Vault media.
-  - `lib/ui/aether_tabs_screen.dart` & `lib/ui/aether_settings_screen.dart` — Swipe-to-close static-snapshot tab grid and language/DPI/DoH/shield settings.
+  - `lib/ui/aether_tabs_screen.dart` & `lib/ui/aether_settings_screen.dart` — Swipe-to-close static-snapshot + Private tab grid and language/DPI/DoH/shield settings.
 - `android/app/src/main/kotlin/com/aether/browser/`:
-  - `MainActivity.kt` — PlatformView bridges (`webview`, `local_player`), MethodChannel API, and hardened `@JavascriptInterface`.
+  - `MainActivity.kt` — `FlutterFragmentActivity` PlatformView bridges (`webview`, `local_player`), `BiometricPrompt` + background auto-lock lifecycle, `VaultShareActivity` Share Sheet handler, MethodChannel API, and hardened `@JavascriptInterface`.
   - `core/network/` — `LocalDpiProxyServer.kt`, `DohResolver.kt`, `DpiPacketSplitter.kt`, `AetherVpnService.kt`, `AetherTunEngine.kt`, `AetherTunnelState.kt`, `AetherVpnTileService.kt`, `AetherVpnWidgetProvider.kt`.
   - `core/security/` — `MalwareShieldEngine.kt`.
-  - `core/downloader/` — `MediaSnifferEngine.kt`, `ScopedDownloadManager.kt`, `AetherVaultManager.kt`.
+  - `core/downloader/` — `MediaSnifferEngine.kt`, `ScopedDownloadManager.kt`, `HlsMp4Remuxer.kt`, `AetherVaultManager.kt`.
   - `core/player/` — `AetherLocalVideoPlayer.kt`.
   - `core/storage/` — `AetherLocalStore.kt`.
 

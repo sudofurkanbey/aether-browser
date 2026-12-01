@@ -1512,7 +1512,23 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
     );
   }
 
-  void _addNewIncognitoTab() {
+  Future<void> _addNewIncognitoTab() async {
+    _debounceTimer?.cancel();
+    _suggestionSeq++;
+    bool supported = false;
+    try {
+      supported = await _engineChannel.invokeMethod<bool>('supportsPrivateTabs') == true;
+    } catch (_) {}
+    if (!mounted) return;
+    if (!supported) {
+      _showCustomToast(
+        tr('Private tabs unavailable', 'Gizli sekme kullanılamıyor'),
+        tr('Update Android System WebView to use isolated private tabs.',
+            'Yalıtılmış gizli sekmeler için Android System WebView uygulamasını güncelleyin.'),
+        tone: ToastTone.securityWarning,
+      );
+      return;
+    }
     final tab = BrowserTab(
         id: 'incognito_${DateTime.now().millisecondsSinceEpoch}',
         url: '',
@@ -1530,6 +1546,7 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
       _findTotalMatches = 0;
       _lastKnownServerUrl = '';
       _urlController.clear();
+      _suggestions = [];
       _isTabsScreenOpen = false;
     });
     _activateNativeTab(tab);
@@ -1776,7 +1793,7 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
   void _onSearchQueryChanged(String query) {
     _debounceTimer?.cancel();
     final trimmed = query.trim();
-    if (trimmed.isEmpty ||
+    if (_isIncognitoTab || trimmed.isEmpty ||
         trimmed.startsWith('http://') ||
         trimmed.startsWith('https://')) {
       _suggestionSeq++;
@@ -1820,7 +1837,7 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
           'fetchSuggestions',
           {'query': trimmed},
         );
-        if (seq != _suggestionSeq || !mounted || !_urlFocusNode.hasFocus) {
+        if (seq != _suggestionSeq || !mounted || _isIncognitoTab || !_urlFocusNode.hasFocus) {
           return;
         }
         if (res != null) {

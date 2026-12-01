@@ -2530,16 +2530,31 @@ class ScopedDownloadManager(
         closeConnectionHeader: Boolean = false
     ): Pair<HttpURLConnection, String> {
         var currentUrl = initialUrl
+        val initialOrigin = runCatching { URI(initialUrl) }.getOrNull()
         var redirects = 0
         var useProxy = localProxyPort > 0
 
         while (redirects < 8) {
+            if (isBlockedDownloadTarget(currentUrl) || !currentUrl.startsWith("http", ignoreCase = true)) {
+                throw java.io.IOException("Blocked download redirect")
+            }
+            val currentOrigin = URI(currentUrl)
+            val sameOrigin = initialOrigin != null &&
+                initialOrigin.scheme.equals(currentOrigin.scheme, true) &&
+                initialOrigin.host.equals(currentOrigin.host, true) &&
+                (if (initialOrigin.port >= 0) initialOrigin.port else initialOrigin.toURL().defaultPort) ==
+                (if (currentOrigin.port >= 0) currentOrigin.port else currentOrigin.toURL().defaultPort)
+            val safeHeaders = if (sameOrigin) extraHeaders else extraHeaders.filterKeys {
+                !it.equals("Authorization", true) && !it.equals("Cookie", true) &&
+                    !it.equals("Referer", true) && !it.equals("Origin", true)
+            }
+            val safeReferer = if (sameOrigin) refererUrl else ""
             val conn = try {
                 createConfiguredConnection(
                     currentUrl,
                     if (useProxy) localProxyPort else 0,
-                    refererUrl,
-                    extraHeaders,
+                    safeReferer,
+                    safeHeaders,
                     maxBytesLimit,
                     rangeStart,
                     sendRangeHeader,
@@ -2556,8 +2571,8 @@ class ScopedDownloadManager(
                     createConfiguredConnection(
                         currentUrl,
                         0,
-                        refererUrl,
-                        extraHeaders,
+                        safeReferer,
+                        safeHeaders,
                         maxBytesLimit,
                         rangeStart,
                         sendRangeHeader,
@@ -2589,11 +2604,16 @@ class ScopedDownloadManager(
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (loc.isNullOrBlank()) break
-                currentUrl = try {
+                val nextUrl = try {
                     if (loc.startsWith("http")) loc else URI(currentUrl).resolve(loc).toString()
                 } catch (_: Exception) {
                     loc
                 }
+                if (currentUrl.startsWith("https://", ignoreCase = true) &&
+                    !nextUrl.startsWith("https://", ignoreCase = true)) {
+                    throw java.io.IOException("Refusing insecure download redirect")
+                }
+                currentUrl = nextUrl
                 redirects++
                 continue
             }
@@ -2601,22 +2621,7 @@ class ScopedDownloadManager(
             return Pair(conn, conn.url?.toString() ?: currentUrl)
         }
 
-        val finalConn = createConfiguredConnection(
-            currentUrl,
-            if (useProxy) localProxyPort else 0,
-            refererUrl,
-            extraHeaders,
-            maxBytesLimit,
-            rangeStart,
-            sendRangeHeader,
-            omitRefererAndOrigin,
-            rangeEnd,
-            sendOriginHeader,
-            connectTimeoutMs,
-            readTimeoutMs,
-            closeConnectionHeader
-        )
-        return Pair(finalConn, finalConn.url?.toString() ?: currentUrl)
+        throw java.io.IOException("Too many redirects or missing redirect location")
     }
 
     private fun createConfiguredConnection(
@@ -2676,15 +2681,8 @@ class ScopedDownloadManager(
         try {
             val cookieMgr = android.webkit.CookieManager.getInstance()
             val directCookie = cookieMgr.getCookie(urlStr)
-            val refCookie = if (effectiveReferer.isNotBlank()) cookieMgr.getCookie(effectiveReferer) else null
-            val mergedCookie = when {
-                !directCookie.isNullOrBlank() && !refCookie.isNullOrBlank() && directCookie != refCookie -> "$directCookie; $refCookie"
-                !directCookie.isNullOrBlank() -> directCookie
-                !refCookie.isNullOrBlank() -> refCookie
-                else -> null
-            }
-            if (!mergedCookie.isNullOrBlank()) {
-                conn.setRequestProperty("Cookie", mergedCookie)
+            if (!directCookie.isNullOrBlank()) {
+                conn.setRequestProperty("Cookie", directCookie)
             }
         } catch (_: Exception) {
         }

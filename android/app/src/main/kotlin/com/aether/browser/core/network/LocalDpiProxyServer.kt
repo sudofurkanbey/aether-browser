@@ -59,6 +59,7 @@ class LocalDpiProxyServer(
     }
 
     private val executor = Executors.newCachedThreadPool()
+    private val clientSlots = java.util.concurrent.Semaphore(32)
     private var serverSocket: ServerSocket? = null
     val isRunning = AtomicBoolean(false)
 
@@ -129,8 +130,18 @@ class LocalDpiProxyServer(
                     if (!isRunning.get()) break
                     continue
                 }
-                executor.execute {
-                    handleClientConnection(clientSocket)
+                if (!clientSlots.tryAcquire()) {
+                    clientSocket.close()
+                    continue
+                }
+                try {
+                    executor.execute {
+                        try { handleClientConnection(clientSocket) }
+                        finally { clientSlots.release() }
+                    }
+                } catch (_: Exception) {
+                    clientSlots.release()
+                    clientSocket.close()
                 }
             }
         } catch (_: Exception) {
@@ -215,7 +226,7 @@ class LocalDpiProxyServer(
 
         try {
             client.tcpNoDelay = true
-            client.soTimeout = 300_000
+            client.soTimeout = 15_000
 
             val clientIn = client.getInputStream()
             val clientOut = client.getOutputStream()
@@ -223,9 +234,12 @@ class LocalDpiProxyServer(
             val requestLine = readHttpHeaderLine(clientIn) ?: return
             var hostHeader = ""
             val extraClientHeaders = mutableListOf<String>()
+            var headerBytes = requestLine.length
             while (true) {
                 val line = readHttpHeaderLine(clientIn) ?: break
                 if (line.isEmpty()) break
+                headerBytes += line.length
+                if (headerBytes > 32_768) return
                 if (line.startsWith("Host:", ignoreCase = true)) {
                     hostHeader = line.substringAfter(":").trim()
                 } else if (!line.startsWith("Proxy-", ignoreCase = true) &&
@@ -234,6 +248,7 @@ class LocalDpiProxyServer(
                     extraClientHeaders.add(line)
                 }
             }
+            client.soTimeout = 300_000
 
             val parts = requestLine.split(" ")
             if (parts.size < 2) return

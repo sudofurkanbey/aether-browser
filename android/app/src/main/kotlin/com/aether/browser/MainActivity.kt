@@ -744,7 +744,7 @@ class MainActivity : FlutterFragmentActivity() {
                 }
                 "fetchSuggestions" -> {
                     val query = call.argument<String>("query")?.trim() ?: ""
-                    if (query.isEmpty()) {
+                    if (query.isEmpty() || activeTabId.startsWith("incognito_")) {
                         result.success(emptyList<String>())
                     } else {
                         val isTr = localStore.isTurkish()
@@ -786,6 +786,24 @@ class MainActivity : FlutterFragmentActivity() {
                                 }
                             }
                         }
+                    }
+                }
+                "supportsPrivateTabs" -> {
+                    if (!supportsWebViewProfiles()) {
+                        result.success(false)
+                    } else {
+                        var probe: WebView? = null
+                        val supported = try {
+                            val view = WebView(this)
+                            probe = view
+                            androidx.webkit.WebViewCompat.setProfile(view, INCOGNITO_PROFILE_NAME)
+                            true
+                        } catch (_: Exception) {
+                            false
+                        } finally {
+                            probe?.destroy()
+                        }
+                        result.success(supported)
                     }
                 }
                 "goBack" -> {
@@ -1780,12 +1798,10 @@ class MainActivity : FlutterFragmentActivity() {
         }
 
         val webView = WebView(this).apply {
-            if (tabId.startsWith("incognito_") && supportsWebViewProfiles()) {
-                try {
-                    androidx.webkit.WebViewCompat.setProfile(this, INCOGNITO_PROFILE_NAME)
-                    isolatedIncognitoTabs.add(tabId)
-                } catch (_: Exception) {
-                }
+            if (tabId.startsWith("incognito_")) {
+                check(supportsWebViewProfiles()) { "Private WebView profiles unavailable" }
+                androidx.webkit.WebViewCompat.setProfile(this, INCOGNITO_PROFILE_NAME)
+                isolatedIncognitoTabs.add(tabId)
             }
             setBackgroundColor(0xFF0A0B0E.toInt())
             malwareShield.hardenWebView(this)

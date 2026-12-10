@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Size
@@ -28,20 +29,33 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
 import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.PSource
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Private AES-256-GCM Encrypted Downloads Vault hidden from OS MediaStore/Gallery,
- * with optional PBKDF2WithHmacSHA256 PIN/password lock and brute-force lockout.
+ * with PIN-wrapped DEK (PBKDF2WithHmacSHA256), sealed per-file FEKs (RSA-2048-OAEP),
+ * and hardware-backed BIOMETRIC_STRONG CryptoObject key wrapping.
  */
 class AetherVaultManager(private val appContext: Context) {
 
@@ -56,18 +70,58 @@ class AetherVaultManager(private val appContext: Context) {
         private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
         private const val KEY_AUTO_LOCK_SEC = "auto_lock_sec"
 
+        // Cryptographic key-wrapping (Format v2)
+        private const val KEY_WRAPPED_DEK_PIN_B64 = "wrapped_dek_pin_b64"
+        private const val KEY_WRAPPED_DEK_PIN_SALT_B64 = "wrapped_dek_pin_salt_b64"
+        private const val KEY_WRAPPED_DEK_PIN_IV_B64 = "wrapped_dek_pin_iv_b64"
+        private const val KEY_WRAPPED_DEK_DEVICE_B64 = "wrapped_dek_device_b64"
+        private const val KEY_WRAPPED_DEK_DEVICE_IV_B64 = "wrapped_dek_device_iv_b64"
+        private const val KEY_WRAPPED_DEK_BIO_B64 = "wrapped_dek_bio_b64"
+        private const val KEY_WRAPPED_DEK_BIO_IV_B64 = "wrapped_dek_bio_iv_b64"
+        private const val KEY_SEAL_PUBKEY_B64 = "vault_seal_pubkey_b64"
+        private const val KEY_SEAL_PRIVKEY_ENC_B64 = "vault_seal_privkey_enc_b64"
+        private const val KEY_SEAL_PRIVKEY_IV_B64 = "vault_seal_privkey_iv_b64"
+        private const val KEY_V2_MIGRATION_DONE = "vault_v2_migration_done"
+
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "aether_vault_aes256_v1"
+        private const val BIO_KEY_ALIAS = "aether_vault_bio_wrap_v2"
         private const val MAGIC = 0x41564C54 // "AVLT"
-        private const val FORMAT_VERSION: Byte = 1
+        private const val FORMAT_VERSION_V1: Byte = 1
+        private const val FORMAT_VERSION_V2: Byte = 2
         private const val CHUNK_SIZE = 65_536
         private const val GCM_TAG_BITS = 128
+        private const val DEK_BYTES = 32
         private const val PBKDF2_ITERATIONS = 120_000
         private const val MAX_SHARED_IMPORT_BYTES = 2L * 1024L * 1024L * 1024L
+        private const val RSA_TRANSFORMATION = "RSA/ECB/OAEPWithSHA-256AndMGF1Padding"
+
+        private val OAEP_PARAMS = OAEPParameterSpec(
+            "SHA-256",
+            "MGF1",
+            MGF1ParameterSpec.SHA1,
+            PSource.PSpecified.DEFAULT
+        )
     }
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val lock = Any()
+    private val metaLock = Any()
+    private val cryptoLock = Any()
+    private val migrationExecutor = Executors.newSingleThreadExecutor()
+    private val migrationRunning = AtomicBoolean(false)
+    private val rng = SecureRandom()
+
+    @Volatile
+    private var unlockedDek: ByteArray? = null
+
+    @Volatile
+    private var unlockedPrivateKey: PrivateKey? = null
+
+    @Volatile
+    private var cachedFileCount: Int = -1
+
+    @Volatile
+    private var cachedTotalSizeBytes: Long = 0L
 
     private val vaultDir: File
         get() = File(appContext.filesDir, "aether_vault").apply {
@@ -123,13 +177,289 @@ class AetherVaultManager(private val appContext: Context) {
         }
     }
 
+    private fun derivePinKek(pin: String, salt: ByteArray): SecretKeySpec {
+        val raw = hashPin(pin, salt)
+        return try {
+            SecretKeySpec(raw.copyOf(), "AES")
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    private fun wrapBytesAesGcm(plain: ByteArray, key: SecretKey): Pair<String, String> {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val encrypted = cipher.doFinal(plain)
+        return Pair(
+            Base64.encodeToString(cipher.iv, Base64.NO_WRAP),
+            Base64.encodeToString(encrypted, Base64.NO_WRAP)
+        )
+    }
+
+    private fun unwrapBytesAesGcm(encB64: String?, ivB64: String?, key: SecretKey): ByteArray? {
+        if (encB64.isNullOrBlank() || ivB64.isNullOrBlank()) return null
+        return try {
+            val iv = Base64.decode(ivB64, Base64.DEFAULT)
+            val enc = Base64.decode(encB64, Base64.DEFAULT)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(enc)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun initSealKeyPairLocked(existingDek: ByteArray? = null): Pair<ByteArray, PrivateKey> {
+        val dek = existingDek ?: ByteArray(DEK_BYTES).also { rng.nextBytes(it) }
+        val kpg = KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048, rng)
+        val kp = kpg.generateKeyPair()
+        val privBytes = kp.private.encoded
+        val dekKey = SecretKeySpec(dek, "AES")
+        val (privIvB64, privEncB64) = try {
+            wrapBytesAesGcm(privBytes, dekKey)
+        } finally {
+            privBytes.fill(0)
+        }
+        prefs.edit()
+            .putString(KEY_SEAL_PUBKEY_B64, Base64.encodeToString(kp.public.encoded, Base64.NO_WRAP))
+            .putString(KEY_SEAL_PRIVKEY_IV_B64, privIvB64)
+            .putString(KEY_SEAL_PRIVKEY_ENC_B64, privEncB64)
+            .apply()
+        return Pair(dek, kp.private)
+    }
+
+    private fun decodePrivateKey(pkcs8Bytes: ByteArray): PrivateKey {
+        return KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(pkcs8Bytes))
+    }
+
+    private fun getSealPublicKeyLocked(): PublicKey? {
+        val pubB64 = prefs.getString(KEY_SEAL_PUBKEY_B64, null)
+        if (!pubB64.isNullOrBlank()) {
+            return runCatching {
+                val encoded = Base64.decode(pubB64, Base64.DEFAULT)
+                KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(encoded))
+            }.getOrNull()
+        }
+        if (!isPasswordEnabled() && ensureDeviceDekUnlockedLocked()) {
+            val freshB64 = prefs.getString(KEY_SEAL_PUBKEY_B64, null) ?: return null
+            return runCatching {
+                val encoded = Base64.decode(freshB64, Base64.DEFAULT)
+                KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(encoded))
+            }.getOrNull()
+        }
+        return null
+    }
+
+    private fun unlockWithDekLocked(dek: ByteArray): Boolean {
+        val encPrivB64 = prefs.getString(KEY_SEAL_PRIVKEY_ENC_B64, null)
+        val ivPrivB64 = prefs.getString(KEY_SEAL_PRIVKEY_IV_B64, null)
+        if (encPrivB64.isNullOrBlank() || ivPrivB64.isNullOrBlank()) {
+            val (createdDek, createdPriv) = initSealKeyPairLocked(dek.copyOf())
+            replaceInMemoryKeysLocked(createdDek, createdPriv)
+            scheduleLegacyV1MigrationAsync()
+            return true
+        }
+        val privBytes = unwrapBytesAesGcm(encPrivB64, ivPrivB64, SecretKeySpec(dek, "AES"))
+            ?: return false
+        return try {
+            val privKey = decodePrivateKey(privBytes)
+            replaceInMemoryKeysLocked(dek.copyOf(), privKey)
+            scheduleLegacyV1MigrationAsync()
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            privBytes.fill(0)
+        }
+    }
+
+    private fun replaceInMemoryKeysLocked(dek: ByteArray?, privKey: PrivateKey?) {
+        unlockedDek?.fill(0)
+        unlockedDek = dek
+        unlockedPrivateKey = privKey
+    }
+
+    private fun ensureDeviceDekUnlockedLocked(): Boolean {
+        if (isPasswordEnabled()) return false
+        if (unlockedDek != null && unlockedPrivateKey != null) {
+            if (!prefs.getBoolean(KEY_V2_MIGRATION_DONE, false)) {
+                scheduleLegacyV1MigrationAsync()
+            }
+            return true
+        }
+        val deviceWrapped = prefs.getString(KEY_WRAPPED_DEK_DEVICE_B64, null)
+        val deviceIv = prefs.getString(KEY_WRAPPED_DEK_DEVICE_IV_B64, null)
+        if (!deviceWrapped.isNullOrBlank() && !deviceIv.isNullOrBlank()) {
+            val dek = unwrapBytesAesGcm(deviceWrapped, deviceIv, getOrCreateMasterKey())
+            if (dek != null) {
+                try {
+                    if (unlockWithDekLocked(dek)) return true
+                } finally {
+                    dek.fill(0)
+                }
+            }
+        }
+        val (newDek, newPriv) = initSealKeyPairLocked()
+        val (ivB64, encB64) = wrapBytesAesGcm(newDek, getOrCreateMasterKey())
+        prefs.edit()
+            .putString(KEY_WRAPPED_DEK_DEVICE_IV_B64, ivB64)
+            .putString(KEY_WRAPPED_DEK_DEVICE_B64, encB64)
+            .apply()
+        replaceInMemoryKeysLocked(newDek, newPriv)
+        scheduleLegacyV1MigrationAsync()
+        return true
+    }
+
+    fun lockVault() {
+        synchronized(cryptoLock) {
+            replaceInMemoryKeysLocked(null, null)
+        }
+    }
+
+    /**
+     * Lock-free and side-effect-free readiness check safe to invoke from UI/snapshot paths.
+     */
+    fun isVaultUnlockedInMemory(): Boolean =
+        !isPasswordEnabled() || (unlockedDek != null && unlockedPrivateKey != null)
+
     fun isPasswordEnabled(): Boolean = prefs.getBoolean(KEY_PASSWORD_ENABLED, false)
 
+    fun hasBiometricWrappedDek(): Boolean =
+        !prefs.getString(KEY_WRAPPED_DEK_BIO_B64, null).isNullOrBlank() &&
+            !prefs.getString(KEY_WRAPPED_DEK_BIO_IV_B64, null).isNullOrBlank()
+
     fun isBiometricEnabled(): Boolean =
-        isPasswordEnabled() && prefs.getBoolean(KEY_BIOMETRIC_ENABLED, false)
+        isPasswordEnabled() && prefs.getBoolean(KEY_BIOMETRIC_ENABLED, false) && hasBiometricWrappedDek()
 
     fun setBiometricEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_BIOMETRIC_ENABLED, enabled && isPasswordEnabled()).apply()
+        if (!enabled || !isPasswordEnabled()) {
+            clearBiometricWrapper()
+        } else {
+            prefs.edit().putBoolean(KEY_BIOMETRIC_ENABLED, true).apply()
+        }
+    }
+
+    private fun clearBiometricWrapperLocked() {
+        prefs.edit()
+            .putBoolean(KEY_BIOMETRIC_ENABLED, false)
+            .remove(KEY_WRAPPED_DEK_BIO_B64)
+            .remove(KEY_WRAPPED_DEK_BIO_IV_B64)
+            .apply()
+        runCatching {
+            KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }.deleteEntry(BIO_KEY_ALIAS)
+        }
+    }
+
+    fun clearBiometricWrapper() {
+        synchronized(cryptoLock) {
+            clearBiometricWrapperLocked()
+        }
+    }
+
+    fun prepareBiometricEncryptCipher(): Cipher? {
+        synchronized(cryptoLock) {
+            if (!isPasswordEnabled() || unlockedDek == null) return null
+            return try {
+                val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                runCatching { ks.deleteEntry(BIO_KEY_ALIAS) }
+                val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+                val builder = KeyGenParameterSpec.Builder(
+                    BIO_KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .setRandomizedEncryptionRequired(true)
+                    .setUserAuthenticationRequired(true)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    builder.setInvalidatedByBiometricEnrollment(true)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                } else {
+                    @Suppress("DEPRECATION")
+                    builder.setUserAuthenticationValidityDurationSeconds(-1)
+                }
+                keyGen.init(builder.build())
+                val bioKey = keyGen.generateKey()
+                Cipher.getInstance("AES/GCM/NoPadding").apply {
+                    init(Cipher.ENCRYPT_MODE, bioKey)
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    fun completeBiometricEnrollment(authenticatedCipher: Cipher): Boolean {
+        synchronized(cryptoLock) {
+            val dek = unlockedDek ?: return false
+            if (!isPasswordEnabled()) return false
+            return try {
+                val iv = authenticatedCipher.iv
+                val encrypted = authenticatedCipher.doFinal(dek)
+                prefs.edit()
+                    .putBoolean(KEY_BIOMETRIC_ENABLED, true)
+                    .putString(KEY_WRAPPED_DEK_BIO_IV_B64, Base64.encodeToString(iv, Base64.NO_WRAP))
+                    .putString(KEY_WRAPPED_DEK_BIO_B64, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                    .apply()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    /**
+     * Returns Pair(Cipher?, keyPermanentlyInvalidated).
+     * When keyPermanentlyInvalidated == true, biometric wrapper was cleared because enrollment changed.
+     */
+    fun prepareBiometricDecryptCipher(): Pair<Cipher?, Boolean> {
+        synchronized(cryptoLock) {
+            if (!isBiometricEnabled()) return Pair(null, false)
+            val ivB64 = prefs.getString(KEY_WRAPPED_DEK_BIO_IV_B64, null) ?: return Pair(null, true)
+            return try {
+                val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                val bioKey = ks.getKey(BIO_KEY_ALIAS, null) as? SecretKey
+                if (bioKey == null) {
+                    clearBiometricWrapperLocked()
+                    return Pair(null, true)
+                }
+                val iv = Base64.decode(ivB64, Base64.DEFAULT)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, bioKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+                Pair(cipher, false)
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                clearBiometricWrapperLocked()
+                Pair(null, true)
+            } catch (_: Exception) {
+                Pair(null, false)
+            }
+        }
+    }
+
+    fun unlockWithBiometricCipher(authenticatedCipher: Cipher): Boolean {
+        synchronized(cryptoLock) {
+            if (!isPasswordEnabled()) return ensureDeviceDekUnlockedLocked()
+            val encB64 = prefs.getString(KEY_WRAPPED_DEK_BIO_B64, null) ?: return false
+            return try {
+                val enc = Base64.decode(encB64, Base64.DEFAULT)
+                val dek = authenticatedCipher.doFinal(enc)
+                try {
+                    val ok = unlockWithDekLocked(dek)
+                    if (ok) {
+                        prefs.edit().putInt(KEY_FAILED_ATTEMPTS, 0).putLong(KEY_LOCKOUT_UNTIL, 0L).apply()
+                    }
+                    ok
+                } finally {
+                    dek.fill(0)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     fun getAutoLockSeconds(): Int = prefs.getInt(KEY_AUTO_LOCK_SEC, 60)
@@ -153,53 +483,96 @@ class AetherVaultManager(private val appContext: Context) {
         if (trimmed.length < 4) {
             return Pair(false, if (tr) "Parola en az 4 karakter olmalıdır." else "Password must be at least 4 characters.")
         }
-        synchronized(lock) {
+        synchronized(cryptoLock) {
             if (isPasswordEnabled()) {
                 val (ok, msg) = verifyPasswordInternal(currentPin ?: "")
                 if (!ok) return Pair(false, msg)
+            } else {
+                ensureDeviceDekUnlockedLocked()
             }
-            val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-            val hash = hashPin(trimmed, salt)
-            prefs.edit()
-                .putBoolean(KEY_PASSWORD_ENABLED, true)
-                .putString(KEY_PASSWORD_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
-                .putString(KEY_PASSWORD_HASH, Base64.encodeToString(hash, Base64.NO_WRAP))
-                .putInt(KEY_FAILED_ATTEMPTS, 0)
-                .putLong(KEY_LOCKOUT_UNTIL, 0L)
-                .apply()
-            return Pair(true, if (tr) "Gizli Kasa parolası kaydedildi." else "Private Vault password saved.")
+
+            val existingDek = unlockedDek?.copyOf() ?: run {
+                val (freshDek, freshPriv) = initSealKeyPairLocked()
+                replaceInMemoryKeysLocked(freshDek, freshPriv)
+                freshDek.copyOf()
+            }
+            try {
+                val authSalt = ByteArray(16).also { rng.nextBytes(it) }
+                val authHash = hashPin(trimmed, authSalt)
+                val kekSalt = ByteArray(16).also { rng.nextBytes(it) }
+                val kek = derivePinKek(trimmed, kekSalt)
+                val (pinIvB64, wrappedDekPinB64) = wrapBytesAesGcm(existingDek, kek)
+
+                prefs.edit()
+                    .putBoolean(KEY_PASSWORD_ENABLED, true)
+                    .putString(KEY_PASSWORD_SALT, Base64.encodeToString(authSalt, Base64.NO_WRAP))
+                    .putString(KEY_PASSWORD_HASH, Base64.encodeToString(authHash, Base64.NO_WRAP))
+                    .putString(KEY_WRAPPED_DEK_PIN_SALT_B64, Base64.encodeToString(kekSalt, Base64.NO_WRAP))
+                    .putString(KEY_WRAPPED_DEK_PIN_IV_B64, pinIvB64)
+                    .putString(KEY_WRAPPED_DEK_PIN_B64, wrappedDekPinB64)
+                    .remove(KEY_WRAPPED_DEK_DEVICE_B64)
+                    .remove(KEY_WRAPPED_DEK_DEVICE_IV_B64)
+                    .putInt(KEY_FAILED_ATTEMPTS, 0)
+                    .putLong(KEY_LOCKOUT_UNTIL, 0L)
+                    .apply()
+
+                unlockWithDekLocked(existingDek)
+                return Pair(true, if (tr) "Gizli Kasa parolası kaydedildi." else "Private Vault password saved.")
+            } finally {
+                existingDek.fill(0)
+            }
         }
     }
 
     fun disablePassword(currentPin: String): Pair<Boolean, String> {
         val tr = isTr()
-        synchronized(lock) {
+        synchronized(cryptoLock) {
             if (!isPasswordEnabled()) {
                 return Pair(true, if (tr) "Parola koruması zaten kapalı." else "Password protection is already off.")
             }
             val (ok, msg) = verifyPasswordInternal(currentPin)
             if (!ok) return Pair(false, msg)
-            prefs.edit()
-                .putBoolean(KEY_PASSWORD_ENABLED, false)
-                .putBoolean(KEY_BIOMETRIC_ENABLED, false)
-                .remove(KEY_PASSWORD_SALT)
-                .remove(KEY_PASSWORD_HASH)
-                .putInt(KEY_FAILED_ATTEMPTS, 0)
-                .putLong(KEY_LOCKOUT_UNTIL, 0L)
-                .apply()
-            return Pair(true, if (tr) "Parola koruması kaldırıldı." else "Password protection removed.")
+
+            val activeDek = unlockedDek?.copyOf() ?: run {
+                val (freshDek, freshPriv) = initSealKeyPairLocked()
+                replaceInMemoryKeysLocked(freshDek, freshPriv)
+                freshDek.copyOf()
+            }
+            try {
+                val (devIvB64, devEncB64) = wrapBytesAesGcm(activeDek, getOrCreateMasterKey())
+                prefs.edit()
+                    .putBoolean(KEY_PASSWORD_ENABLED, false)
+                    .putBoolean(KEY_BIOMETRIC_ENABLED, false)
+                    .putString(KEY_WRAPPED_DEK_DEVICE_IV_B64, devIvB64)
+                    .putString(KEY_WRAPPED_DEK_DEVICE_B64, devEncB64)
+                    .remove(KEY_PASSWORD_SALT)
+                    .remove(KEY_PASSWORD_HASH)
+                    .remove(KEY_WRAPPED_DEK_PIN_SALT_B64)
+                    .remove(KEY_WRAPPED_DEK_PIN_IV_B64)
+                    .remove(KEY_WRAPPED_DEK_PIN_B64)
+                    .putInt(KEY_FAILED_ATTEMPTS, 0)
+                    .putLong(KEY_LOCKOUT_UNTIL, 0L)
+                    .apply()
+                clearBiometricWrapperLocked()
+                return Pair(true, if (tr) "Parola koruması kaldırıldı." else "Password protection removed.")
+            } finally {
+                activeDek.fill(0)
+            }
         }
     }
 
     fun verifyPassword(pin: String): Pair<Boolean, String> {
-        synchronized(lock) {
+        synchronized(cryptoLock) {
             return verifyPasswordInternal(pin)
         }
     }
 
     private fun verifyPasswordInternal(pin: String): Pair<Boolean, String> {
         val tr = isTr()
-        if (!isPasswordEnabled()) return Pair(true, if (tr) "Kasa açık." else "Vault unlocked.")
+        if (!isPasswordEnabled()) {
+            ensureDeviceDekUnlockedLocked()
+            return Pair(true, if (tr) "Kasa açık." else "Vault unlocked.")
+        }
         val remaining = getLockoutRemainingSec()
         if (remaining > 0) {
             return Pair(
@@ -213,10 +586,52 @@ class AetherVaultManager(private val appContext: Context) {
         if (saltB64.isNullOrBlank() || hashB64.isNullOrBlank()) {
             return Pair(false, if (tr) "Kasa parola kaydı bulunamadı." else "Vault password record not found.")
         }
+        val trimmed = pin.trim()
         val salt = Base64.decode(saltB64, Base64.DEFAULT)
         val expected = Base64.decode(hashB64, Base64.DEFAULT)
-        val candidate = hashPin(pin.trim(), salt)
+        val candidate = hashPin(trimmed, salt)
         if (MessageDigest.isEqual(expected, candidate)) {
+            val wrappedPinB64 = prefs.getString(KEY_WRAPPED_DEK_PIN_B64, null)
+            val wrappedPinIvB64 = prefs.getString(KEY_WRAPPED_DEK_PIN_IV_B64, null)
+            val wrappedPinSaltB64 = prefs.getString(KEY_WRAPPED_DEK_PIN_SALT_B64, null)
+            if (!wrappedPinB64.isNullOrBlank() && !wrappedPinIvB64.isNullOrBlank() && !wrappedPinSaltB64.isNullOrBlank()) {
+                val kekSalt = Base64.decode(wrappedPinSaltB64, Base64.DEFAULT)
+                val kek = derivePinKek(trimmed, kekSalt)
+                val dek = unwrapBytesAesGcm(wrappedPinB64, wrappedPinIvB64, kek)
+                    ?: return Pair(
+                        false,
+                        if (tr) "Kasa anahtarı çözülemedi." else "Unable to unwrap vault key."
+                    )
+                try {
+                    if (!unlockWithDekLocked(dek)) {
+                        return Pair(
+                            false,
+                            if (tr) "Kasa özel anahtarı çözülemedi." else "Unable to unlock vault keypair."
+                        )
+                    }
+                } finally {
+                    dek.fill(0)
+                }
+            } else {
+                // Upgrade path from legacy v1 PIN-only setup to Format v2 PIN-wrapped DEK
+                val (freshDek, freshPriv) = initSealKeyPairLocked()
+                try {
+                    val kekSalt = ByteArray(16).also { rng.nextBytes(it) }
+                    val kek = derivePinKek(trimmed, kekSalt)
+                    val (pinIvB64, pinEncB64) = wrapBytesAesGcm(freshDek, kek)
+                    prefs.edit()
+                        .putString(KEY_WRAPPED_DEK_PIN_SALT_B64, Base64.encodeToString(kekSalt, Base64.NO_WRAP))
+                        .putString(KEY_WRAPPED_DEK_PIN_IV_B64, pinIvB64)
+                        .putString(KEY_WRAPPED_DEK_PIN_B64, pinEncB64)
+                        .remove(KEY_WRAPPED_DEK_DEVICE_B64)
+                        .remove(KEY_WRAPPED_DEK_DEVICE_IV_B64)
+                        .apply()
+                    replaceInMemoryKeysLocked(freshDek.copyOf(), freshPriv)
+                    scheduleLegacyV1MigrationAsync()
+                } finally {
+                    freshDek.fill(0)
+                }
+            }
             prefs.edit().putInt(KEY_FAILED_ATTEMPTS, 0).putLong(KEY_LOCKOUT_UNTIL, 0L).apply()
             return Pair(true, if (tr) "Kasa açıldı." else "Vault unlocked.")
         } else {
@@ -233,23 +648,58 @@ class AetherVaultManager(private val appContext: Context) {
         }
     }
 
+    private fun refreshCachedCountsLocked() {
+        val raw = prefs.getString(KEY_FILES_JSON, null)
+        if (raw.isNullOrBlank()) {
+            cachedFileCount = 0
+            cachedTotalSizeBytes = 0L
+            return
+        }
+        var count = 0
+        var total = 0L
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "")
+                val encName = obj.optString("encryptedFileName", "")
+                if (id.isBlank() || encName.isBlank()) continue
+                if (!File(vaultDir, encName).exists()) continue
+                count++
+                total += obj.optLong("sizeBytes", 0L)
+            }
+        }
+        cachedFileCount = count
+        cachedTotalSizeBytes = total
+    }
+
     fun getStatus(): Map<String, Any> {
-        val files = listVaultFiles()
-        val totalBytes = files.sumOf { (it["sizeBytes"] as? Number)?.toLong() ?: 0L }
+        if (cachedFileCount < 0) {
+            synchronized(metaLock) {
+                if (cachedFileCount < 0) {
+                    refreshCachedCountsLocked()
+                }
+            }
+        }
         return mapOf(
             "isPasswordEnabled" to isPasswordEnabled(),
             "isBiometricEnabled" to isBiometricEnabled(),
             "autoLockSeconds" to getAutoLockSeconds(),
-            "fileCount" to files.size,
-            "totalSizeBytes" to totalBytes,
+            "fileCount" to cachedFileCount.coerceAtLeast(0),
+            "totalSizeBytes" to cachedTotalSizeBytes.coerceAtLeast(0L),
             "lockoutRemainingSec" to getLockoutRemainingSec()
         )
     }
 
     fun listVaultFiles(): List<Map<String, Any>> {
-        synchronized(lock) {
-            val raw = prefs.getString(KEY_FILES_JSON, null) ?: return emptyList()
+        synchronized(metaLock) {
+            val raw = prefs.getString(KEY_FILES_JSON, null) ?: run {
+                cachedFileCount = 0
+                cachedTotalSizeBytes = 0L
+                return emptyList()
+            }
             val out = mutableListOf<Map<String, Any>>()
+            var total = 0L
             try {
                 val arr = JSONArray(raw)
                 for (i in 0 until arr.length()) {
@@ -258,12 +708,14 @@ class AetherVaultManager(private val appContext: Context) {
                     val encName = obj.optString("encryptedFileName", "")
                     if (id.isBlank() || encName.isBlank()) continue
                     if (!File(vaultDir, encName).exists()) continue
+                    val sz = obj.optLong("sizeBytes", 0L)
+                    total += sz
                     out.add(
                         mapOf(
                             "id" to id,
                             "fileName" to obj.optString("fileName", "dosya"),
                             "mimeType" to obj.optString("mimeType", "video/mp4"),
-                            "sizeBytes" to obj.optLong("sizeBytes", 0L),
+                            "sizeBytes" to sz,
                             "createdAtMs" to obj.optLong("createdAtMs", 0L),
                             "durationMs" to obj.optLong("durationMs", 0L)
                         )
@@ -272,6 +724,8 @@ class AetherVaultManager(private val appContext: Context) {
             } catch (_: Exception) {
                 return emptyList()
             }
+            cachedFileCount = out.size
+            cachedTotalSizeBytes = total
             return out.sortedByDescending { (it["createdAtMs"] as? Number)?.toLong() ?: 0L }
         }
     }
@@ -299,41 +753,117 @@ class AetherVaultManager(private val appContext: Context) {
         return "application/octet-stream"
     }
 
+    private fun sealFekWithPublicKey(fek: ByteArray, pubKey: PublicKey): ByteArray {
+        val cipher = Cipher.getInstance(RSA_TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, pubKey, OAEP_PARAMS)
+        return cipher.doFinal(fek)
+    }
+
+    private fun unsealFekWithPrivateKey(wrappedFek: ByteArray, privKey: PrivateKey): ByteArray {
+        val cipher = Cipher.getInstance(RSA_TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, privKey, OAEP_PARAMS)
+        return cipher.doFinal(wrappedFek)
+    }
+
     private fun encryptSmallBytesToFile(destFile: File, plainBytes: ByteArray) {
-        val key = getOrCreateMasterKey()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val encrypted = cipher.doFinal(plainBytes)
-        DataOutputStream(BufferedOutputStream(FileOutputStream(destFile))).use { out ->
-            out.writeInt(MAGIC)
-            out.writeByte(FORMAT_VERSION.toInt())
-            out.writeByte(iv.size)
-            out.write(iv)
-            out.writeInt(encrypted.size)
-            out.write(encrypted)
-            out.flush()
+        val sealPub = synchronized(cryptoLock) { getSealPublicKeyLocked() }
+        if (sealPub == null) {
+            val key = getOrCreateMasterKey()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val encrypted = cipher.doFinal(plainBytes)
+            DataOutputStream(BufferedOutputStream(FileOutputStream(destFile))).use { out ->
+                out.writeInt(MAGIC)
+                out.writeByte(FORMAT_VERSION_V1.toInt())
+                out.writeByte(iv.size)
+                out.write(iv)
+                out.writeInt(encrypted.size)
+                out.write(encrypted)
+                out.flush()
+            }
+            return
+        }
+
+        val fek = ByteArray(DEK_BYTES).also { rng.nextBytes(it) }
+        try {
+            val wrappedFek = sealFekWithPublicKey(fek, sealPub)
+            val iv = ByteArray(12).also { rng.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(fek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            val encrypted = cipher.doFinal(plainBytes)
+            DataOutputStream(BufferedOutputStream(FileOutputStream(destFile))).use { out ->
+                out.writeInt(MAGIC)
+                out.writeByte(FORMAT_VERSION_V2.toInt())
+                out.writeShort(wrappedFek.size)
+                out.write(wrappedFek)
+                out.writeByte(iv.size)
+                out.write(iv)
+                out.writeInt(encrypted.size)
+                out.write(encrypted)
+                out.flush()
+            }
+        } finally {
+            fek.fill(0)
         }
     }
 
     private fun decryptSmallBytesFromFile(srcFile: File): ByteArray? {
         if (!srcFile.exists() || srcFile.length() <= 16L) return null
+        val privKey = synchronized(cryptoLock) {
+            if (isPasswordEnabled()) {
+                unlockedPrivateKey
+            } else {
+                if (ensureDeviceDekUnlockedLocked()) unlockedPrivateKey else null
+            }
+        } ?: return null
+
         return try {
-            val key = getOrCreateMasterKey()
             DataInputStream(BufferedInputStream(FileInputStream(srcFile))).use { input ->
                 if (input.readInt() != MAGIC) return null
-                if (input.readByte() != FORMAT_VERSION) return null
-                val ivLen = input.readUnsignedByte()
-                if (ivLen != 12) return null
-                val iv = ByteArray(ivLen)
-                input.readFully(iv)
-                val encLen = input.readInt()
-                if (encLen <= 0 || encLen > 2 * 1024 * 1024) return null
-                val encBytes = ByteArray(encLen)
-                input.readFully(encBytes)
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-                cipher.doFinal(encBytes)
+                val version = input.readByte()
+                when (version) {
+                    FORMAT_VERSION_V1 -> {
+                        val ivLen = input.readUnsignedByte()
+                        if (ivLen != 12) return null
+                        val iv = ByteArray(ivLen)
+                        input.readFully(iv)
+                        val encLen = input.readInt()
+                        if (encLen <= 0 || encLen > 2 * 1024 * 1024) return null
+                        val encBytes = ByteArray(encLen)
+                        input.readFully(encBytes)
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+                        cipher.doFinal(encBytes)
+                    }
+                    FORMAT_VERSION_V2 -> {
+                        val wrappedLen = input.readUnsignedShort()
+                        if (wrappedLen <= 0 || wrappedLen > 1024) return null
+                        val wrappedFek = ByteArray(wrappedLen)
+                        input.readFully(wrappedFek)
+                        val fek = unsealFekWithPrivateKey(wrappedFek, privKey)
+                        try {
+                            val ivLen = input.readUnsignedByte()
+                            if (ivLen != 12) return null
+                            val iv = ByteArray(ivLen)
+                            input.readFully(iv)
+                            val encLen = input.readInt()
+                            if (encLen <= 0 || encLen > 2 * 1024 * 1024) return null
+                            val encBytes = ByteArray(encLen)
+                            input.readFully(encBytes)
+                            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                            cipher.init(
+                                Cipher.DECRYPT_MODE,
+                                SecretKeySpec(fek, "AES"),
+                                GCMParameterSpec(GCM_TAG_BITS, iv)
+                            )
+                            cipher.doFinal(encBytes)
+                        } finally {
+                            fek.fill(0)
+                        }
+                    }
+                    else -> null
+                }
             }
         } catch (_: Exception) {
             null
@@ -421,7 +951,7 @@ class AetherVaultManager(private val appContext: Context) {
 
     fun getVaultThumbnailData(id: String): Pair<String?, Long> {
         if (!isValidVaultId(id)) return Pair(null, 0L)
-        val meta = synchronized(lock) { findRawRecordById(id) } ?: return Pair(null, 0L)
+        val meta = synchronized(metaLock) { findRawRecordById(id) } ?: return Pair(null, 0L)
         val cachedDur = meta.optLong("durationMs", 0L)
         val thumbFile = File(vaultDir, "av_${id}.thumb")
         if (thumbFile.exists()) {
@@ -448,7 +978,7 @@ class AetherVaultManager(private val appContext: Context) {
                 }
             }
             if (dur > 0L && dur != cachedDur) {
-                synchronized(lock) {
+                synchronized(metaLock) {
                     val raw = prefs.getString(KEY_FILES_JSON, "[]") ?: "[]"
                     runCatching {
                         val arr = JSONArray(raw)
@@ -481,34 +1011,17 @@ class AetherVaultManager(private val appContext: Context) {
             throw IllegalStateException("Şifrelenecek geçerli dosya bulunamadı.")
         }
         val safeMime = normalizeMediaMimeType(mimeType, displayFileName)
-        val key = getOrCreateMasterKey()
+        val sealPub = synchronized(cryptoLock) { getSealPublicKeyLocked() }
         val id = UUID.randomUUID().toString().replace("-", "").take(16)
         val encName = "av_${id}.enc"
         val destFile = File(vaultDir, encName)
 
         try {
             BufferedInputStream(FileInputStream(sourceFile), CHUNK_SIZE).use { input ->
-                DataOutputStream(BufferedOutputStream(FileOutputStream(destFile), CHUNK_SIZE)).use { out ->
-                    out.writeInt(MAGIC)
-                    out.writeByte(FORMAT_VERSION.toInt())
-                    out.writeInt(CHUNK_SIZE)
-
-                    val buffer = ByteArray(CHUNK_SIZE)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                        cipher.init(Cipher.ENCRYPT_MODE, key)
-                        val iv = cipher.iv
-                        val encrypted = cipher.doFinal(buffer, 0, read)
-                        if (iv.size != 12) {
-                            throw IllegalStateException("Beklenmeyen GCM IV uzunluğu.")
-                        }
-                        out.write(iv)
-                        out.writeInt(encrypted.size)
-                        out.write(encrypted)
-                    }
-                    out.flush()
+                if (sealPub != null) {
+                    writeEncryptedV2Stream(input, destFile, sealPub)
+                } else {
+                    writeEncryptedV1FallbackStream(input, destFile)
                 }
             }
 
@@ -529,10 +1042,11 @@ class AetherVaultManager(private val appContext: Context) {
                 put("encryptedFileName", encName)
             }
 
-            synchronized(lock) {
+            synchronized(metaLock) {
                 val arr = JSONArray(prefs.getString(KEY_FILES_JSON, "[]") ?: "[]")
                 arr.put(record)
                 prefs.edit().putString(KEY_FILES_JSON, arr.toString()).apply()
+                refreshCachedCountsLocked()
             }
 
             return mapOf(
@@ -550,51 +1064,286 @@ class AetherVaultManager(private val appContext: Context) {
         }
     }
 
+    private fun writeEncryptedV2Stream(input: BufferedInputStream, destFile: File, sealPub: PublicKey) {
+        val fek = ByteArray(DEK_BYTES).also { rng.nextBytes(it) }
+        try {
+            val wrappedFek = sealFekWithPublicKey(fek, sealPub)
+            val fekSpec = SecretKeySpec(fek, "AES")
+            DataOutputStream(BufferedOutputStream(FileOutputStream(destFile), CHUNK_SIZE)).use { out ->
+                out.writeInt(MAGIC)
+                out.writeByte(FORMAT_VERSION_V2.toInt())
+                out.writeInt(CHUNK_SIZE)
+                out.writeShort(wrappedFek.size)
+                out.write(wrappedFek)
+
+                val buffer = ByteArray(CHUNK_SIZE)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    val iv = ByteArray(12).also { rng.nextBytes(it) }
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, fekSpec, GCMParameterSpec(GCM_TAG_BITS, iv))
+                    val encrypted = cipher.doFinal(buffer, 0, read)
+                    out.write(iv)
+                    out.writeInt(encrypted.size)
+                    out.write(encrypted)
+                }
+                out.flush()
+            }
+        } finally {
+            fek.fill(0)
+        }
+    }
+
+    private fun writeEncryptedV1FallbackStream(input: BufferedInputStream, destFile: File) {
+        val key = getOrCreateMasterKey()
+        DataOutputStream(BufferedOutputStream(FileOutputStream(destFile), CHUNK_SIZE)).use { out ->
+            out.writeInt(MAGIC)
+            out.writeByte(FORMAT_VERSION_V1.toInt())
+            out.writeInt(CHUNK_SIZE)
+
+            val buffer = ByteArray(CHUNK_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                val iv = cipher.iv
+                val encrypted = cipher.doFinal(buffer, 0, read)
+                if (iv.size != 12) {
+                    throw IllegalStateException("Beklenmeyen GCM IV uzunluğu.")
+                }
+                out.write(iv)
+                out.writeInt(encrypted.size)
+                out.write(encrypted)
+            }
+            out.flush()
+        }
+    }
+
     private fun decryptVaultFileToStream(id: String, output: OutputStream) {
         if (!isValidVaultId(id)) throw IllegalStateException("Geçersiz kasa kimliği.")
-        val encName = synchronized(lock) {
+        val privKey = synchronized(cryptoLock) {
+            if (isPasswordEnabled()) {
+                unlockedPrivateKey ?: throw SecurityException("Kasa kilitli.")
+            } else {
+                if (!ensureDeviceDekUnlockedLocked()) throw SecurityException("Kasa anahtarı hazır değil.")
+                unlockedPrivateKey ?: throw SecurityException("Kasa anahtarı kilitli.")
+            }
+        }
+        val encName = synchronized(metaLock) {
             findRawRecordById(id)?.optString("encryptedFileName", "") ?: ""
         }
         if (encName.isBlank()) throw IllegalStateException("Kasa kaydı bulunamadı.")
         val encFile = File(vaultDir, encName)
         if (!encFile.exists()) throw IllegalStateException("Şifreli kasa dosyası mevcut değil.")
 
-        val key = getOrCreateMasterKey()
+        decryptRawFileToStream(encFile, privKey, output)
+    }
+
+    private fun decryptRawFileToStream(encFile: File, privKey: PrivateKey, output: OutputStream) {
         DataInputStream(BufferedInputStream(FileInputStream(encFile), CHUNK_SIZE)).use { input ->
             val magic = input.readInt()
             if (magic != MAGIC) throw IllegalStateException("Geçersiz kasa dosya başlığı.")
             val version = input.readByte()
-            if (version != FORMAT_VERSION) throw IllegalStateException("Desteklenmeyen kasa sürümü.")
             val chunkSize = input.readInt()
             if (chunkSize <= 0 || chunkSize > 4 * 1024 * 1024) {
                 throw IllegalStateException("Geçersiz parça boyutu.")
             }
 
-            while (true) {
-                val iv = ByteArray(12)
-                val first = input.read()
-                if (first == -1) break
-                iv[0] = first.toByte()
-                input.readFully(iv, 1, 11)
-                val encLen = input.readInt()
-                if (encLen <= 0 || encLen > chunkSize + 256) {
-                    throw EOFException("Bozuk şifreli blok.")
+            var fekToWipe: ByteArray? = null
+            val decryptKey: SecretKey = when (version) {
+                FORMAT_VERSION_V1 -> getOrCreateMasterKey()
+                FORMAT_VERSION_V2 -> {
+                    val wrappedLen = input.readUnsignedShort()
+                    if (wrappedLen <= 0 || wrappedLen > 1024) {
+                        throw IllegalStateException("Geçersiz sarmalanmış anahtar.")
+                    }
+                    val wrappedFek = ByteArray(wrappedLen)
+                    input.readFully(wrappedFek)
+                    val fek = unsealFekWithPrivateKey(wrappedFek, privKey)
+                    fekToWipe = fek
+                    SecretKeySpec(fek, "AES")
                 }
-                val encBytes = ByteArray(encLen)
-                input.readFully(encBytes)
-
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-                val plain = cipher.doFinal(encBytes)
-                output.write(plain)
+                else -> throw IllegalStateException("Desteklenmeyen kasa sürümü.")
             }
-            output.flush()
+
+            try {
+                while (true) {
+                    val iv = ByteArray(12)
+                    val first = input.read()
+                    if (first == -1) break
+                    iv[0] = first.toByte()
+                    input.readFully(iv, 1, 11)
+                    val encLen = input.readInt()
+                    if (encLen <= 0 || encLen > chunkSize + 256) {
+                        throw EOFException("Bozuk şifreli blok.")
+                    }
+                    val encBytes = ByteArray(encLen)
+                    input.readFully(encBytes)
+
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, decryptKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+                    val plain = cipher.doFinal(encBytes)
+                    output.write(plain)
+                }
+                output.flush()
+            } finally {
+                fekToWipe?.fill(0)
+            }
+        }
+    }
+
+    private fun readVaultFormatVersion(file: File): Byte? {
+        if (!file.exists() || file.length() < 5L) return null
+        return try {
+            DataInputStream(FileInputStream(file)).use { input ->
+                if (input.readInt() != MAGIC) null else input.readByte()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun scheduleLegacyV1MigrationAsync() {
+        if (prefs.getBoolean(KEY_V2_MIGRATION_DONE, false)) return
+        if (!migrationRunning.compareAndSet(false, true)) return
+        migrationExecutor.execute {
+            try {
+                runLegacyV1MigrationBackground()
+            } catch (_: Exception) {
+            } finally {
+                migrationRunning.set(false)
+            }
+        }
+    }
+
+    private fun runLegacyV1MigrationBackground() {
+        if (prefs.getBoolean(KEY_V2_MIGRATION_DONE, false)) return
+        val sealPub = synchronized(cryptoLock) {
+            if (isPasswordEnabled() && unlockedPrivateKey == null) return
+            getSealPublicKeyLocked()
+        } ?: return
+
+        val recordsSnapshot = synchronized(metaLock) {
+            val raw = prefs.getString(KEY_FILES_JSON, "[]") ?: "[]"
+            val items = mutableListOf<Pair<String, String>>()
+            val valid = runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    items.add(Pair(obj.optString("id", ""), obj.optString("encryptedFileName", "")))
+                }
+            }.isSuccess
+            if (!valid) null else items
+        } ?: run {
+            prefs.edit().putBoolean(KEY_V2_MIGRATION_DONE, true).apply()
+            return
+        }
+
+        var allSucceeded = true
+        for ((id, encName) in recordsSnapshot) {
+            if (isPasswordEnabled() && unlockedPrivateKey == null) {
+                allSucceeded = false
+                break
+            }
+            if (encName.isNotBlank()) {
+                val encFile = File(vaultDir, encName)
+                if (encFile.exists() && readVaultFormatVersion(encFile) == FORMAT_VERSION_V1) {
+                    val tempOut = File(vaultDir, "${encName}.v2tmp")
+                    val migrated = runCatching {
+                        migrateSingleV1MediaToV2(encFile, tempOut, sealPub)
+                    }.getOrElse { false }
+                    if (!migrated) {
+                        tempOut.delete()
+                        allSucceeded = false
+                    }
+                }
+            }
+            if (id.isNotBlank()) {
+                val thumbFile = File(vaultDir, "av_${id}.thumb")
+                if (thumbFile.exists() && readVaultFormatVersion(thumbFile) == FORMAT_VERSION_V1) {
+                    val thumbTmp = File(vaultDir, "av_${id}.thumb.v2tmp")
+                    val migratedThumb = runCatching {
+                        val plain = decryptSmallBytesFromFile(thumbFile) ?: return@runCatching false
+                        encryptSmallBytesToFile(thumbTmp, plain)
+                        thumbFile.delete() && thumbTmp.renameTo(thumbFile)
+                    }.getOrElse { false }
+                    if (!migratedThumb) {
+                        thumbTmp.delete()
+                        allSucceeded = false
+                    }
+                }
+            }
+        }
+        if (allSucceeded) {
+            prefs.edit().putBoolean(KEY_V2_MIGRATION_DONE, true).apply()
+        }
+    }
+
+    private fun migrateSingleV1MediaToV2(
+        encFile: File,
+        tempOut: File,
+        sealPub: PublicKey
+    ): Boolean {
+        val fek = ByteArray(DEK_BYTES).also { rng.nextBytes(it) }
+        try {
+            val wrappedFek = sealFekWithPublicKey(fek, sealPub)
+            val fekSpec = SecretKeySpec(fek, "AES")
+            val masterKey = getOrCreateMasterKey()
+            DataInputStream(BufferedInputStream(FileInputStream(encFile), CHUNK_SIZE)).use { input ->
+                if (input.readInt() != MAGIC) return false
+                if (input.readByte() != FORMAT_VERSION_V1) return false
+                val chunkSize = input.readInt()
+                if (chunkSize <= 0 || chunkSize > 4 * 1024 * 1024) return false
+
+                DataOutputStream(BufferedOutputStream(FileOutputStream(tempOut), CHUNK_SIZE)).use { out ->
+                    out.writeInt(MAGIC)
+                    out.writeByte(FORMAT_VERSION_V2.toInt())
+                    out.writeInt(chunkSize)
+                    out.writeShort(wrappedFek.size)
+                    out.write(wrappedFek)
+
+                    while (true) {
+                        val ivIn = ByteArray(12)
+                        val first = input.read()
+                        if (first == -1) break
+                        ivIn[0] = first.toByte()
+                        input.readFully(ivIn, 1, 11)
+                        val encLen = input.readInt()
+                        if (encLen <= 0 || encLen > chunkSize + 256) {
+                            throw EOFException("Bozuk v1 blok.")
+                        }
+                        val encIn = ByteArray(encLen)
+                        input.readFully(encIn)
+
+                        val decCipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        decCipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, ivIn))
+                        val plain = decCipher.doFinal(encIn)
+
+                        val ivOut = ByteArray(12).also { rng.nextBytes(it) }
+                        val encCipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        encCipher.init(Cipher.ENCRYPT_MODE, fekSpec, GCMParameterSpec(GCM_TAG_BITS, ivOut))
+                        val encOut = encCipher.doFinal(plain)
+                        plain.fill(0)
+
+                        out.write(ivOut)
+                        out.writeInt(encOut.size)
+                        out.write(encOut)
+                    }
+                    out.flush()
+                }
+            }
+            if (!encFile.delete()) return false
+            return tempOut.renameTo(encFile)
+        } finally {
+            fek.fill(0)
         }
     }
 
     fun decryptToPreviewFile(id: String): Pair<File, String>? {
         if (!isValidVaultId(id)) return null
-        val meta = synchronized(lock) { findRawRecordById(id) } ?: return null
+        val meta = synchronized(metaLock) { findRawRecordById(id) } ?: return null
         val fileName = meta.optString("fileName", "aether_media.mp4")
         val mime = meta.optString("mimeType", "video/mp4")
         val ext = fileName.substringAfterLast(".", "mp4").lowercase().ifBlank { "mp4" }
@@ -769,7 +1518,7 @@ class AetherVaultManager(private val appContext: Context) {
     fun exportVaultFileToPublicDownloads(id: String): Pair<Boolean, String> {
         val tr = isTr()
         if (!isValidVaultId(id)) return Pair(false, if (tr) "Geçersiz kasa kimliği." else "Invalid vault ID.")
-        val meta = synchronized(lock) { findRawRecordById(id) }
+        val meta = synchronized(metaLock) { findRawRecordById(id) }
             ?: return Pair(false, if (tr) "Kasa dosyası bulunamadı." else "Vault file not found.")
         val rawName = meta.optString("fileName", "aether_export.mp4").ifBlank { "aether_export.mp4" }
         val safeMime = normalizeMediaMimeType(meta.optString("mimeType", "video/mp4"), rawName)
@@ -854,7 +1603,7 @@ class AetherVaultManager(private val appContext: Context) {
 
     fun deleteVaultFile(id: String): Boolean {
         if (!isValidVaultId(id)) return false
-        synchronized(lock) {
+        synchronized(metaLock) {
             val raw = prefs.getString(KEY_FILES_JSON, "[]") ?: "[]"
             val arr = try {
                 JSONArray(raw)
@@ -878,22 +1627,35 @@ class AetherVaultManager(private val appContext: Context) {
             }
             if (removed) {
                 prefs.edit().putString(KEY_FILES_JSON, newArr.toString()).apply()
+                refreshCachedCountsLocked()
             }
             return removed
         }
     }
 
-    fun clearPreviewCache() {
+    private fun clearCacheSubdir(subdirName: String) {
         try {
-            val dir = File(appContext.cacheDir, "vault_preview")
+            val dir = File(appContext.cacheDir, subdirName)
             if (!dir.exists()) return
             dir.listFiles()?.forEach { file ->
                 if (file.name != ".nomedia") {
-                    file.delete()
+                    file.deleteRecursively()
                 }
             }
         } catch (_: Exception) {
         }
+    }
+
+    fun clearPreviewCache() = clearCacheSubdir("vault_preview")
+
+    fun clearStagingCache() = clearCacheSubdir("vault_staging")
+
+    fun clearWebViewDownloadCache() = clearCacheSubdir("wv_downloads")
+
+    fun clearAllTempCaches() {
+        clearPreviewCache()
+        clearStagingCache()
+        clearWebViewDownloadCache()
     }
 
     private fun findRawRecordById(id: String): JSONObject? {

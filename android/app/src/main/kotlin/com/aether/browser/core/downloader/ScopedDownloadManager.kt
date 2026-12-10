@@ -2529,6 +2529,9 @@ class ScopedDownloadManager(
         allowDirectFallback: Boolean = false,
         closeConnectionHeader: Boolean = false
     ): Pair<HttpURLConnection, String> {
+        // All download requests must pass through the proxy's resolved-address
+        // checks. Direct retries would otherwise allow private-network targets.
+        if (localProxyPort <= 0) throw java.io.IOException("Download proxy unavailable")
         var currentUrl = initialUrl
         val initialOrigin = runCatching { URI(initialUrl) }.getOrNull()
         var redirects = 0
@@ -2566,38 +2569,14 @@ class ScopedDownloadManager(
                     closeConnectionHeader
                 )
             } catch (e: Exception) {
-                if (useProxy && allowDirectFallback) {
-                    useProxy = false
-                    createConfiguredConnection(
-                        currentUrl,
-                        0,
-                        safeReferer,
-                        safeHeaders,
-                        maxBytesLimit,
-                        rangeStart,
-                        sendRangeHeader,
-                        omitRefererAndOrigin,
-                        rangeEnd,
-                        sendOriginHeader,
-                        connectTimeoutMs,
-                        readTimeoutMs,
-                        closeConnectionHeader
-                    )
-                } else {
-                    throw e
-                }
+                throw e
             }
 
             val code = try {
                 conn.responseCode
             } catch (e: Exception) {
                 conn.disconnect()
-                if (useProxy && allowDirectFallback) {
-                    useProxy = false
-                    continue
-                } else {
-                    throw e
-                }
+                throw e
             }
 
             if (code in listOf(301, 302, 303, 307, 308)) {
@@ -2658,13 +2637,25 @@ class ScopedDownloadManager(
         if (closeConnectionHeader) {
             conn.setRequestProperty("Connection", "close")
         }
-        extraHeaders["Authorization"]?.takeIf { it.isNotBlank() }?.let {
-            conn.setRequestProperty("Authorization", it)
-        }
-
         val effectiveReferer = extraHeaders["Referer"]?.takeIf { it.isNotBlank() } ?: refererUrl
         if (!omitRefererAndOrigin && effectiveReferer.isNotBlank()) {
-            conn.setRequestProperty("Referer", effectiveReferer)
+            // Match the browser's strict-origin-when-cross-origin policy:
+            // never send a page path, query, or fragment to another origin.
+            val safeReferer = try {
+                val ref = URI(effectiveReferer)
+                val target = URI(urlStr)
+                val refPort = if (ref.port >= 0) ref.port else ref.toURL().defaultPort
+                val targetPort = if (target.port >= 0) target.port else target.toURL().defaultPort
+                val sameOrigin = ref.scheme.equals(target.scheme, true) &&
+                    ref.host != null && ref.host.equals(target.host, true) && refPort == targetPort
+                when {
+                    ref.host == null || ref.scheme !in listOf("http", "https") -> ""
+                    ref.scheme.equals("https", true) && target.scheme.equals("http", true) -> ""
+                    sameOrigin -> URI(ref.scheme, null, ref.host, ref.port, ref.path, ref.query, null).toString()
+                    else -> URI(ref.scheme, null, ref.host, ref.port, "/", null, null).toString()
+                }
+            } catch (_: Exception) { "" }
+            if (safeReferer.isNotEmpty()) conn.setRequestProperty("Referer", safeReferer)
             if (sendOriginHeader) {
                 val origin = extraHeaders["Origin"]?.takeIf { it.isNotBlank() } ?: try {
                     val u = URI(effectiveReferer)
@@ -2679,10 +2670,12 @@ class ScopedDownloadManager(
         }
 
         try {
-            val cookieMgr = android.webkit.CookieManager.getInstance()
-            val directCookie = cookieMgr.getCookie(urlStr)
-            if (!directCookie.isNullOrBlank()) {
-                conn.setRequestProperty("Cookie", directCookie)
+            if (extraHeaders["X-Aether-Private-Session"] != "true") {
+                val cookieMgr = android.webkit.CookieManager.getInstance()
+                val directCookie = cookieMgr.getCookie(urlStr)
+                if (!directCookie.isNullOrBlank()) {
+                    conn.setRequestProperty("Cookie", directCookie)
+                }
             }
         } catch (_: Exception) {
         }

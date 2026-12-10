@@ -5,6 +5,7 @@ import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import com.aether.browser.core.security.MalwareShieldEngine
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -12,7 +13,9 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -59,7 +62,10 @@ class LocalDpiProxyServer(
     }
 
     private val executor = Executors.newCachedThreadPool()
-    private val clientSlots = java.util.concurrent.Semaphore(32)
+    private val clientSlots = Semaphore(128)
+    private val tlsRecFallbackHosts = ConcurrentHashMap<String, Long>()
+    private val tlsRecFallbackTtlMs = 30 * 60 * 1000L
+    private val maxTlsRecFallbackHosts = 256
     private var serverSocket: ServerSocket? = null
     val isRunning = AtomicBoolean(false)
 
@@ -248,7 +254,7 @@ class LocalDpiProxyServer(
                     extraClientHeaders.add(line)
                 }
             }
-            client.soTimeout = 300_000
+            client.soTimeout = 90_000
 
             val parts = requestLine.split(" ")
             if (parts.size < 2) return
@@ -284,7 +290,7 @@ class LocalDpiProxyServer(
                 upstream = Socket(Proxy.NO_PROXY)
                 upstream.tcpNoDelay = true
                 upstream.keepAlive = true
-                upstream.soTimeout = 300_000
+                upstream.soTimeout = 90_000
                 upstream.connect(InetSocketAddress(resolvedAddress, port), 12_000)
 
                 // 3. Acknowledge CONNECT tunnel to Chromium
@@ -295,16 +301,40 @@ class LocalDpiProxyServer(
                 val upstreamOut = upstream.getOutputStream()
 
                 // 4. Intercept & Split the initial TLS ClientHello packet
-                forwardInitialClientHelloWithDpiBypass(
+                val usedTlsRec = forwardInitialClientHelloWithDpiBypass(
                     clientIn = clientIn,
                     upstreamOut = upstreamOut,
                     sniHost = host
                 )
 
-                // 5. Full-duplex bidirectional pipe (waits for downstream video transfer cleanly)
+                // 5. Full-duplex bidirectional pipe (detect immediate tlsrec rejection on first upstream read)
                 val downStreamFuture = executor.submit {
                     try {
-                        pipeStream(upstreamIn, clientOut)
+                        if (usedTlsRec) {
+                            val firstBuf = ByteArray(16384)
+                            val firstRead = try {
+                                upstreamIn.read(firstBuf)
+                            } catch (e: IOException) {
+                                markHostForPureTcpFallback(host)
+                                throw e
+                            }
+                            if (firstRead <= 0) {
+                                markHostForPureTcpFallback(host)
+                            } else {
+                                if (firstRead >= 2 &&
+                                    firstBuf[0] == 0x15.toByte() &&
+                                    firstBuf[1] == 0x03.toByte()
+                                ) {
+                                    markHostForPureTcpFallback(host)
+                                }
+                                clientOut.write(firstBuf, 0, firstRead)
+                                clientOut.flush()
+                                totalBytesCounter.addAndGet(firstRead.toLong())
+                                pipeStream(upstreamIn, clientOut)
+                            }
+                        } else {
+                            pipeStream(upstreamIn, clientOut)
+                        }
                     } catch (_: Exception) {
                     } finally {
                         try {
@@ -344,7 +374,7 @@ class LocalDpiProxyServer(
                 }
                 upstream = Socket(Proxy.NO_PROXY)
                 upstream.tcpNoDelay = true
-                upstream.soTimeout = 300_000
+                upstream.soTimeout = 90_000
                 upstream.connect(InetSocketAddress(resolvedAddress, parsedPort), 12_000)
                 val upstreamOut = upstream.getOutputStream()
 
@@ -383,25 +413,78 @@ class LocalDpiProxyServer(
         }
     }
 
+    private fun shouldUsePureTcpFallback(host: String): Boolean {
+        val key = host.trim().lowercase()
+        val recordedAt = tlsRecFallbackHosts[key] ?: return false
+        if (System.currentTimeMillis() - recordedAt > tlsRecFallbackTtlMs) {
+            tlsRecFallbackHosts.remove(key, recordedAt)
+            return false
+        }
+        return true
+    }
+
+    private fun markHostForPureTcpFallback(host: String) {
+        val key = host.trim().lowercase()
+        if (key.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (tlsRecFallbackHosts.size >= maxTlsRecFallbackHosts) {
+            tlsRecFallbackHosts.entries.removeIf { now - it.value > tlsRecFallbackTtlMs }
+            if (tlsRecFallbackHosts.size >= maxTlsRecFallbackHosts) {
+                val oldestKey = tlsRecFallbackHosts.entries.minByOrNull { it.value }?.key
+                if (oldestKey != null) tlsRecFallbackHosts.remove(oldestKey)
+            }
+        }
+        tlsRecFallbackHosts[key] = now
+    }
+
+    private fun sendPureTcpMicroSplit(
+        buffer: ByteArray,
+        bytesRead: Int,
+        payloadStart: Int,
+        sniSplitOffset: Int,
+        sniEndOffset: Int,
+        upstreamOut: OutputStream
+    ) {
+        val rawCut1 = 2
+        val rawCut2 = (payloadStart + sniSplitOffset).coerceIn(rawCut1 + 1, bytesRead - 2)
+        val rawCut3 = (payloadStart + sniEndOffset).coerceIn(rawCut2 + 1, bytesRead - 1)
+
+        upstreamOut.write(buffer, 0, rawCut1)
+        upstreamOut.flush()
+        sleepMicros(4)
+
+        upstreamOut.write(buffer, rawCut1, rawCut2 - rawCut1)
+        upstreamOut.flush()
+        sleepMicros(4)
+
+        upstreamOut.write(buffer, rawCut2, rawCut3 - rawCut2)
+        upstreamOut.flush()
+        sleepMicros(4)
+
+        upstreamOut.write(buffer, rawCut3, bytesRead - rawCut3)
+        upstreamOut.flush()
+    }
+
     /**
      * Reads the initial TLS ClientHello (including large 1800+ byte TLS 1.3 Post-Quantum ClientHellos)
      * and applies either ByeDPI TLS Record Layer Splitting (`tlsrec`) or Raw TCP Multi-Segment Splitting.
+     * Returns `true` when 2-record TLS Record splitting (`tlsrec`) was applied for this connection.
      */
     private fun forwardInitialClientHelloWithDpiBypass(
         clientIn: InputStream,
         upstreamOut: OutputStream,
         sniHost: String
-    ) {
+    ): Boolean {
         val buffer = ByteArray(16384)
         var bytesRead = clientIn.read(buffer)
-        if (bytesRead <= 0) return
+        if (bytesRead <= 0) return false
 
         val strategy = currentStrategy
         if (strategy == FragmentationStrategy.PASSIVE_DOH_ONLY) {
             totalBytesCounter.addAndGet(bytesRead.toLong())
             upstreamOut.write(buffer, 0, bytesRead)
             upstreamOut.flush()
-            return
+            return false
         }
 
         val isTlsHandshake = bytesRead >= 5 &&
@@ -412,7 +495,7 @@ class LocalDpiProxyServer(
             totalBytesCounter.addAndGet(bytesRead.toLong())
             upstreamOut.write(buffer, 0, bytesRead)
             upstreamOut.flush()
-            return
+            return false
         }
 
         val tlsMajor = buffer[1]
@@ -430,6 +513,7 @@ class LocalDpiProxyServer(
 
         totalBytesCounter.addAndGet(bytesRead.toLong())
 
+        var usedTlsRec = false
         if (recordLen > 4 && expectedTotal <= bytesRead) {
             val payloadStart = 5
             val (sniSplitOffset, sniEndOffset) = findSniSplitOffsetsInPayload(
@@ -441,57 +525,54 @@ class LocalDpiProxyServer(
 
             when (strategy) {
                 FragmentationStrategy.ADAPTIVE_SNI_SPLIT -> {
-                    // ByeDPI `--tlsrec 1+s --split 2`:
-                    // Split single TLS Handshake Record into 2 valid TLS Handshake Records right after
-                    // the 2nd character of the SNI hostname, and send the first 2 bytes separately!
-                    val len1 = sniSplitOffset.coerceIn(2, recordLen - 2)
-                    val len2 = recordLen - len1
+                    if (shouldUsePureTcpFallback(sniHost)) {
+                        sendPureTcpMicroSplit(
+                            buffer = buffer,
+                            bytesRead = bytesRead,
+                            payloadStart = payloadStart,
+                            sniSplitOffset = sniSplitOffset,
+                            sniEndOffset = sniEndOffset,
+                            upstreamOut = upstreamOut
+                        )
+                    } else {
+                        // ByeDPI `--tlsrec 1+s --split 2`:
+                        // Split single TLS Handshake Record into 2 valid TLS Handshake Records right after
+                        // the 2nd character of the SNI hostname, and send the first 2 bytes separately!
+                        val len1 = sniSplitOffset.coerceIn(2, recordLen - 2)
+                        val len2 = recordLen - len1
 
-                    val rec1 = buildTlsRecord(tlsMajor, tlsMinor, buffer, payloadStart, len1)
-                    val rec2 = buildTlsRecord(tlsMajor, tlsMinor, buffer, payloadStart + len1, len2)
+                        val rec1 = buildTlsRecord(tlsMajor, tlsMinor, buffer, payloadStart, len1)
+                        val rec2 = buildTlsRecord(tlsMajor, tlsMinor, buffer, payloadStart + len1, len2)
 
-                    // TCP Segment 1: First 2 bytes of TLS Record 1
-                    upstreamOut.write(rec1, 0, 2)
-                    upstreamOut.flush()
-                    sleepMicros(4)
+                        // TCP Segment 1: First 2 bytes of TLS Record 1
+                        upstreamOut.write(rec1, 0, 2)
+                        upstreamOut.flush()
+                        sleepMicros(4)
 
-                    // TCP Segment 2: Remainder of TLS Record 1 (cuts off inside SNI hostname!)
-                    upstreamOut.write(rec1, 2, rec1.size - 2)
-                    upstreamOut.flush()
-                    sleepMicros(4)
+                        // TCP Segment 2: Remainder of TLS Record 1 (cuts off inside SNI hostname!)
+                        upstreamOut.write(rec1, 2, rec1.size - 2)
+                        upstreamOut.flush()
+                        sleepMicros(4)
 
-                    // TCP Segment 3: TLS Record 2 (rest of SNI hostname + extensions)
-                    upstreamOut.write(rec2)
-                    if (bytesRead > expectedTotal) {
-                        upstreamOut.write(buffer, expectedTotal, bytesRead - expectedTotal)
+                        // TCP Segment 3: TLS Record 2 (rest of SNI hostname + extensions)
+                        upstreamOut.write(rec2)
+                        if (bytesRead > expectedTotal) {
+                            upstreamOut.write(buffer, expectedTotal, bytesRead - expectedTotal)
+                        }
+                        upstreamOut.flush()
+                        usedTlsRec = true
                     }
-                    upstreamOut.flush()
                 }
 
                 FragmentationStrategy.AGGRESSIVE_MICRO_CHUNKS -> {
-                    // Pure Raw TCP Multi-Segment Split (Untouched TLS Record header, 4 TCP segments):
-                    // Segment 1: bytes 0..1 (2 bytes)
-                    // Segment 2: bytes 2..(5 + sniSplitOffset)
-                    // Segment 3: bytes (5 + sniSplitOffset)..(5 + sniEndOffset)
-                    // Segment 4: remainder
-                    val rawCut1 = 2
-                    val rawCut2 = (payloadStart + sniSplitOffset).coerceIn(rawCut1 + 1, bytesRead - 2)
-                    val rawCut3 = (payloadStart + sniEndOffset).coerceIn(rawCut2 + 1, bytesRead - 1)
-
-                    upstreamOut.write(buffer, 0, rawCut1)
-                    upstreamOut.flush()
-                    sleepMicros(4)
-
-                    upstreamOut.write(buffer, rawCut1, rawCut2 - rawCut1)
-                    upstreamOut.flush()
-                    sleepMicros(4)
-
-                    upstreamOut.write(buffer, rawCut2, rawCut3 - rawCut2)
-                    upstreamOut.flush()
-                    sleepMicros(4)
-
-                    upstreamOut.write(buffer, rawCut3, bytesRead - rawCut3)
-                    upstreamOut.flush()
+                    sendPureTcpMicroSplit(
+                        buffer = buffer,
+                        bytesRead = bytesRead,
+                        payloadStart = payloadStart,
+                        sniSplitOffset = sniSplitOffset,
+                        sniEndOffset = sniEndOffset,
+                        upstreamOut = upstreamOut
+                    )
                 }
 
                 FragmentationStrategy.PASSIVE_DOH_ONLY -> {
@@ -509,6 +590,7 @@ class LocalDpiProxyServer(
             upstreamOut.flush()
             fragmentedCounter.incrementAndGet()
         }
+        return usedTlsRec
     }
 
     /**

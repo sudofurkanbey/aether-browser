@@ -56,8 +56,8 @@ android {
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
-                // Fallback for open-source local builds when key.properties is absent
-                signingConfigs.getByName("debug")
+                // Produce an unsigned release when no release key is configured.
+                null
             }
         }
     }

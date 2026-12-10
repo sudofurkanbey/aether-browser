@@ -75,12 +75,23 @@ class MainActivity : FlutterFragmentActivity() {
     private lateinit var localStore: AetherLocalStore
     private lateinit var downloadManager: ScopedDownloadManager
     private var localVideoPlayer: AetherLocalVideoPlayer? = null
+    private val vaultExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     private fun getOrCreateLocalPlayer(): AetherLocalVideoPlayer =
         localVideoPlayer ?: AetherLocalVideoPlayer(applicationContext).also { localVideoPlayer = it }
 
     private fun isVaultAccessAllowed(): Boolean =
-        !vaultManager.isPasswordEnabled() || vaultSessionUnlocked
+        !vaultManager.isPasswordEnabled() ||
+            (vaultSessionUnlocked && vaultManager.isVaultUnlockedInMemory())
+
+    private fun lockVaultSession() {
+        vaultSessionUnlocked = false
+        vaultBackgroundedAtMs = 0L
+        if (::vaultManager.isInitialized) {
+            vaultManager.lockVault()
+            vaultManager.clearPreviewCache()
+        }
+    }
 
     private fun isAllowedPublicFilePath(path: String): Boolean {
         return try {
@@ -123,12 +134,15 @@ class MainActivity : FlutterFragmentActivity() {
     private val tabTitles = ConcurrentHashMap<String, String>()
     private val tabProgress = ConcurrentHashMap<String, Int>()
     private val tabPreviews = ConcurrentHashMap<String, String>()
+    private val tabBridgeTokens = ConcurrentHashMap<String, String>()
     private val pendingProxyLoadTabs = ConcurrentHashMap.newKeySet<String>()
     private val desktopModeTabs = ConcurrentHashMap.newKeySet<String>()
     private val readerModeTabs = ConcurrentHashMap.newKeySet<String>()
     private val suggestExecutor = Executors.newFixedThreadPool(2)
     @Volatile
     private var vaultSessionUnlocked: Boolean = false
+    @Volatile
+    private var vaultSecureScreenActive: Boolean = false
     @Volatile
     private var vaultBackgroundedAtMs: Long = 0L
     @Volatile
@@ -145,6 +159,40 @@ class MainActivity : FlutterFragmentActivity() {
     private var cinemaEnterTimestampMs: Long = 0L
     @Volatile
     private var lastToastEvent: Map<String, Any>? = null
+
+    private fun newBridgeToken(): String {
+        val bytes = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun isValidBridgeToken(tabId: String, candidate: String?): Boolean {
+        if (candidate.isNullOrBlank()) return false
+        val expected = tabBridgeTokens[tabId] ?: return false
+        return java.security.MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            candidate.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun isLaunchedFromHistory(intent: Intent?): Boolean =
+        intent != null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+
+    private fun updateSecureWindowFlags() {
+        val enable = vaultSecureScreenActive || activeTabId.startsWith("incognito_")
+        runOnUiThread {
+            if (enable) {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    setRecentsScreenshotEnabled(false)
+                }
+            } else {
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    setRecentsScreenshotEnabled(true)
+                }
+            }
+        }
+    }
 
     private fun currentWebView(): WebView? = tabWebViews[activeTabId]
 
@@ -225,6 +273,9 @@ class MainActivity : FlutterFragmentActivity() {
         )
         mediaSniffer = MediaSnifferEngine()
         vaultManager = AetherVaultManager(applicationContext)
+        vaultExecutor.execute {
+            vaultManager.clearAllTempCaches()
+        }
         downloadManager = ScopedDownloadManager(applicationContext, malwareShield, vaultManager).apply {
             webViewFetchFallback = { taskId, url, _, _, _, desiredHeight, originTabId ->
                 triggerWebViewFetchDownload(taskId, url, desiredHeight, originTabId)
@@ -275,26 +326,29 @@ class MainActivity : FlutterFragmentActivity() {
 
         super.onCreate(savedInstanceState)
 
-        if (intent?.action == ACTION_REQUEST_VPN) {
-            handleSystemVpnToggle(true)
+        if (!isLaunchedFromHistory(intent)) {
+            if (intent?.action == ACTION_REQUEST_VPN) {
+                handleSystemVpnToggle(true)
+            }
+            handleIncomingShareIntent(intent)
         }
-        handleIncomingShareIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == ACTION_REQUEST_VPN) {
-            handleSystemVpnToggle(true)
+        if (!isLaunchedFromHistory(intent)) {
+            if (intent.action == ACTION_REQUEST_VPN) {
+                handleSystemVpnToggle(true)
+            }
+            handleIncomingShareIntent(intent)
         }
-        handleIncomingShareIntent(intent)
     }
 
     private fun canUseBiometricAuth(): Boolean {
         return try {
             BiometricManager.from(this).canAuthenticate(
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+                BiometricManager.Authenticators.BIOMETRIC_STRONG
             ) == BiometricManager.BIOMETRIC_SUCCESS
         } catch (_: Exception) {
             false
@@ -309,13 +363,13 @@ class MainActivity : FlutterFragmentActivity() {
         if (bgAt <= 0L || !vaultSessionUnlocked) return
         val timeoutSec = vaultManager.getAutoLockSeconds()
         if (timeoutSec >= 0 && (System.currentTimeMillis() - bgAt) >= timeoutSec * 1000L) {
-            vaultSessionUnlocked = false
-            vaultManager.clearPreviewCache()
+            lockVaultSession()
         }
     }
 
     private fun handleIncomingShareIntent(incoming: Intent?) {
         val intent = incoming ?: return
+        if (isLaunchedFromHistory(intent)) return
         val action = intent.action ?: return
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
 
@@ -964,14 +1018,19 @@ class MainActivity : FlutterFragmentActivity() {
                     val variantUrl = call.argument<String>("variantUrl")
                     val maxBytesLimit = call.argument<Number>("maxBytesLimit")?.toLong() ?: 0L
                     val customLabel = call.argument<String>("customLabel")
-                    val saveToVault = call.argument<Boolean>("saveToVault")
-                        ?: localStore.isDownloadToVaultByDefault()
+                    val saveToVault = if (activeTabId.startsWith("incognito_")) {
+                        true
+                    } else {
+                        call.argument<Boolean>("saveToVault")
+                            ?: localStore.isDownloadToVaultByDefault()
+                    }
                     val stream = mediaSniffer.findStreamById(streamId)
                         ?: mediaSniffer.activePlayingVideo
                     if (stream != null) {
                         val effectiveTarget = variantUrl?.takeIf { it.isNotBlank() } ?: stream.url
                         val curTabUrl = tabUrls[activeTabId] ?: ""
-                        val streamHeaders = mediaSniffer.getHeadersForUrl(effectiveTarget)
+                        val streamHeaders = HashMap(mediaSniffer.getHeadersForUrl(effectiveTarget))
+                        if (activeTabId.startsWith("incognito_")) streamHeaders["X-Aether-Private-Session"] = "true"
                         val exactReferer = streamHeaders["Referer"]?.takeIf { it.isNotBlank() } ?: curTabUrl
                         val (msg, isWarn) = downloadManager.enqueueDownload(
                             stream = stream,
@@ -1065,14 +1124,22 @@ class MainActivity : FlutterFragmentActivity() {
                 }
                 "getVaultData" -> {
                     checkAutoLockTimeoutOnForeground()
-                    result.success(
-                        mapOf(
-                            "status" to vaultManager.getStatus(),
-                            "files" to if (isVaultAccessAllowed()) vaultManager.listVaultFiles() else emptyList<Any>(),
-                            "isVaultUnlocked" to isVaultAccessAllowed(),
-                            "canUseBiometric" to canUseBiometricAuth()
-                        )
-                    )
+                    val unlocked = isVaultAccessAllowed()
+                    val bioSupported = canUseBiometricAuth()
+                    vaultExecutor.execute {
+                        val status = vaultManager.getStatus()
+                        val files = if (unlocked) vaultManager.listVaultFiles() else emptyList<Any>()
+                        runOnUiThread {
+                            result.success(
+                                mapOf(
+                                    "status" to status,
+                                    "files" to files,
+                                    "isVaultUnlocked" to unlocked,
+                                    "canUseBiometric" to bioSupported
+                                )
+                            )
+                        }
+                    }
                 }
                 "authenticateVaultBiometric" -> {
                     val enableMode = call.argument<Boolean>("enableMode") ?: false
@@ -1081,76 +1148,162 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(
                             mapOf(
                                 "ok" to false,
-                                "message" to if (tr) "Cihazda kayıtlı biyometrik doğrulama bulunamadı." else "No biometric credentials enrolled on this device."
+                                "message" to if (tr) "Cihazda Class 3 (Güçlü) biyometrik doğrulama bulunamadı." else "No Class 3 (Strong) biometric credentials enrolled on this device."
                             )
                         )
                         return@setMethodCallHandler
                     }
-                    runOnUiThread {
-                        var replied = false
-                        fun replyOnce(payload: Map<String, Any>) {
-                            if (!replied) {
-                                replied = true
-                                isBiometricPromptShowing = false
-                                result.success(payload)
-                            }
-                        }
-                        try {
-                            isBiometricPromptShowing = true
-                            val executor = ContextCompat.getMainExecutor(this)
-                            val prompt = BiometricPrompt(
-                                this,
-                                executor,
-                                object : BiometricPrompt.AuthenticationCallback() {
-                                    override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult) {
-                                        if (enableMode) {
-                                            vaultManager.setBiometricEnabled(true)
-                                        }
-                                        vaultSessionUnlocked = true
-                                        vaultBackgroundedAtMs = 0L
-                                        replyOnce(
-                                            mapOf(
-                                                "ok" to true,
-                                                "status" to vaultManager.getStatus(),
-                                                "isVaultUnlocked" to isVaultAccessAllowed()
-                                            )
-                                        )
-                                    }
+                    if (enableMode && (!isVaultAccessAllowed() || !vaultManager.isPasswordEnabled())) {
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "status" to vaultManager.getStatus(),
+                                "message" to if (tr) "Önce Kasa parolanızla kilidi açın." else "Unlock Vault with your PIN first."
+                            )
+                        )
+                        return@setMethodCallHandler
+                    }
 
-                                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                                        replyOnce(
-                                            mapOf(
-                                                "ok" to false,
-                                                "errorCode" to errorCode,
-                                                "message" to errString.toString()
-                                            )
+                    vaultExecutor.execute {
+                        val preparedCipher: javax.crypto.Cipher?
+                        if (enableMode) {
+                            preparedCipher = vaultManager.prepareBiometricEncryptCipher()
+                            if (preparedCipher == null) {
+                                val status = vaultManager.getStatus()
+                                runOnUiThread {
+                                    result.success(
+                                        mapOf(
+                                            "ok" to false,
+                                            "status" to status,
+                                            "message" to if (tr) "Biyometrik donanım anahtarı oluşturulamadı." else "Unable to prepare hardware biometric key."
                                         )
-                                    }
+                                    )
                                 }
-                            )
-                            val info = BiometricPrompt.PromptInfo.Builder()
-                                .setTitle(if (tr) "Aether Gizli Kasa" else "Aether Private Vault")
-                                .setSubtitle(
-                                    if (enableMode) {
-                                        if (tr) "Kasa için biyometrik kilidi etkinleştir" else "Enable biometric unlock for Vault"
-                                    } else {
-                                        if (tr) "Şifreli dosyaların kilidini açın" else "Verify identity to unlock encrypted files"
+                                return@execute
+                            }
+                        } else {
+                            val (decCipher, invalidated) = vaultManager.prepareBiometricDecryptCipher()
+                            if (invalidated) {
+                                val status = vaultManager.getStatus()
+                                runOnUiThread {
+                                    result.success(
+                                        mapOf(
+                                            "ok" to false,
+                                            "invalidated" to true,
+                                            "status" to status,
+                                            "message" to if (tr) {
+                                                "Cihaz biyometri kayıtları değişti. Kasa parolasıyla açıp biyometriyi yeniden etkinleştirin."
+                                            } else {
+                                                "Device biometrics changed. Unlock with PIN and re-enable biometric unlock."
+                                            }
+                                        )
+                                    )
+                                }
+                                return@execute
+                            }
+                            if (decCipher == null) {
+                                val status = vaultManager.getStatus()
+                                runOnUiThread {
+                                    result.success(
+                                        mapOf(
+                                            "ok" to false,
+                                            "status" to status,
+                                            "message" to if (tr) "Biyometrik kasa anahtarı hazır değil. Parola ile kilidi açın." else "Biometric vault key is unavailable. Unlock with PIN."
+                                        )
+                                    )
+                                }
+                                return@execute
+                            }
+                            preparedCipher = decCipher
+                        }
+
+                        runOnUiThread {
+                            var replied = false
+                            fun replyOnce(payload: Map<String, Any>) {
+                                if (!replied) {
+                                    replied = true
+                                    isBiometricPromptShowing = false
+                                    result.success(payload)
+                                }
+                            }
+                            try {
+                                isBiometricPromptShowing = true
+                                val executor = ContextCompat.getMainExecutor(this)
+                                val prompt = BiometricPrompt(
+                                    this,
+                                    executor,
+                                    object : BiometricPrompt.AuthenticationCallback() {
+                                        override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult) {
+                                            val authedCipher = authResult.cryptoObject?.cipher
+                                            vaultExecutor.execute {
+                                                val ok = if (authedCipher == null) {
+                                                    false
+                                                } else if (enableMode) {
+                                                    vaultManager.completeBiometricEnrollment(authedCipher)
+                                                } else {
+                                                    vaultManager.unlockWithBiometricCipher(authedCipher)
+                                                }
+                                                val status = vaultManager.getStatus()
+                                                runOnUiThread {
+                                                    if (!ok) {
+                                                        replyOnce(
+                                                            mapOf(
+                                                                "ok" to false,
+                                                                "status" to status,
+                                                                "message" to if (tr) {
+                                                                    "Kasa anahtarı biyometri ile çözülemedi. Parolayı deneyin."
+                                                                } else {
+                                                                    "Unable to unlock vault key with biometrics. Please use your PIN."
+                                                                }
+                                                            )
+                                                        )
+                                                        return@runOnUiThread
+                                                    }
+                                                    vaultSessionUnlocked = true
+                                                    vaultBackgroundedAtMs = 0L
+                                                    replyOnce(
+                                                        mapOf(
+                                                            "ok" to true,
+                                                            "status" to status,
+                                                            "isVaultUnlocked" to isVaultAccessAllowed()
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                            replyOnce(
+                                                mapOf(
+                                                    "ok" to false,
+                                                    "errorCode" to errorCode,
+                                                    "message" to errString.toString()
+                                                )
+                                            )
+                                        }
                                     }
                                 )
-                                .setNegativeButtonText(if (tr) "İptal" else "Cancel")
-                                .setAllowedAuthenticators(
-                                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                                        BiometricManager.Authenticators.BIOMETRIC_WEAK
+                                val info = BiometricPrompt.PromptInfo.Builder()
+                                    .setTitle(if (tr) "Aether Gizli Kasa" else "Aether Private Vault")
+                                    .setSubtitle(
+                                        if (enableMode) {
+                                            if (tr) "Kasa anahtarını donanım biyometrisine bağla" else "Bind vault key to hardware biometrics"
+                                        } else {
+                                            if (tr) "Şifreli kasa anahtarının kilidini açın" else "Verify biometrics to unlock vault key"
+                                        }
+                                    )
+                                    .setNegativeButtonText(if (tr) "İptal" else "Cancel")
+                                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                                    .build()
+                                prompt.authenticate(info, BiometricPrompt.CryptoObject(preparedCipher))
+                            } catch (e: Exception) {
+                                replyOnce(
+                                    mapOf(
+                                        "ok" to false,
+                                        "message" to (e.localizedMessage ?: if (tr) "Biyometrik istem başlatılamadı." else "Unable to start biometric prompt.")
+                                    )
                                 )
-                                .build()
-                            prompt.authenticate(info)
-                        } catch (e: Exception) {
-                            replyOnce(
-                                mapOf(
-                                    "ok" to false,
-                                    "message" to (e.localizedMessage ?: if (tr) "Biyometrik istem başlatılamadı." else "Unable to start biometric prompt.")
-                                )
-                            )
+                            }
                         }
                     }
                 }
@@ -1160,11 +1313,21 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(mapOf("ok" to false, "status" to vaultManager.getStatus()))
                         return@setMethodCallHandler
                     }
-                    if (enabled && (!vaultManager.isPasswordEnabled() || !canUseBiometricAuth())) {
+                    if (!enabled) {
+                        vaultExecutor.execute {
+                            vaultManager.clearBiometricWrapper()
+                            val status = vaultManager.getStatus()
+                            runOnUiThread {
+                                result.success(mapOf("ok" to true, "status" to status))
+                            }
+                        }
+                        return@setMethodCallHandler
+                    }
+                    if (!vaultManager.isPasswordEnabled() || !canUseBiometricAuth() || !vaultManager.hasBiometricWrappedDek()) {
                         result.success(mapOf("ok" to false, "status" to vaultManager.getStatus()))
                         return@setMethodCallHandler
                     }
-                    vaultManager.setBiometricEnabled(enabled)
+                    vaultManager.setBiometricEnabled(true)
                     result.success(mapOf("ok" to true, "status" to vaultManager.getStatus()))
                 }
                 "setVaultAutoLock" -> {
@@ -1179,37 +1342,44 @@ class MainActivity : FlutterFragmentActivity() {
                 "setVaultPassword" -> {
                     val newPin = call.argument<String>("newPin") ?: ""
                     val currentPin = call.argument<String>("currentPin")
-                    Thread {
+                    vaultExecutor.execute {
                         val (ok, msg) = vaultManager.setPassword(newPin, currentPin)
                         if (ok) vaultSessionUnlocked = true
+                        val status = vaultManager.getStatus()
                         runOnUiThread {
-                            result.success(mapOf("ok" to ok, "message" to msg, "status" to vaultManager.getStatus()))
+                            result.success(mapOf("ok" to ok, "message" to msg, "status" to status))
                         }
-                    }.start()
+                    }
                 }
                 "disableVaultPassword" -> {
                     val currentPin = call.argument<String>("currentPin") ?: ""
-                    Thread {
+                    vaultExecutor.execute {
                         val (ok, msg) = vaultManager.disablePassword(currentPin)
                         if (ok) vaultSessionUnlocked = false
+                        val status = vaultManager.getStatus()
                         runOnUiThread {
-                            result.success(mapOf("ok" to ok, "message" to msg, "status" to vaultManager.getStatus()))
+                            result.success(mapOf("ok" to ok, "message" to msg, "status" to status))
                         }
-                    }.start()
+                    }
                 }
                 "verifyVaultPassword" -> {
                     val pin = call.argument<String>("pin") ?: ""
-                    Thread {
+                    vaultExecutor.execute {
                         val (ok, msg) = vaultManager.verifyPassword(pin)
                         if (ok) vaultSessionUnlocked = true
+                        val status = vaultManager.getStatus()
                         runOnUiThread {
-                            result.success(mapOf("ok" to ok, "message" to msg, "status" to vaultManager.getStatus()))
+                            result.success(mapOf("ok" to ok, "message" to msg, "status" to status))
                         }
-                    }.start()
+                    }
                 }
                 "lockVaultPreview" -> {
-                    vaultSessionUnlocked = false
-                    vaultManager.clearPreviewCache()
+                    lockVaultSession()
+                    result.success(true)
+                }
+                "setSecureScreenMode" -> {
+                    vaultSecureScreenActive = call.argument<Boolean>("enabled") ?: false
+                    updateSecureWindowFlags()
                     result.success(true)
                 }
                 "moveDownloadToVault" -> {
@@ -1462,9 +1632,10 @@ class MainActivity : FlutterFragmentActivity() {
                             else -> "image/jpeg"
                         }
                         val fileName = URLUtil.guessFileName(targetUrl, null, guessedMime)
-                        val saveToVault = localStore.isDownloadToVaultByDefault()
+                        val saveToVault = activeTabId.startsWith("incognito_") || localStore.isDownloadToVaultByDefault()
                         val curTabUrl = tabUrls[activeTabId] ?: ""
-                        val headers = mediaSniffer.getHeadersForUrl(targetUrl)
+                        val headers = HashMap(mediaSniffer.getHeadersForUrl(targetUrl))
+                        if (activeTabId.startsWith("incognito_")) headers["X-Aether-Private-Session"] = "true"
                         val (msg, isWarn) = downloadManager.enqueueDirectFileDownload(
                             url = targetUrl,
                             fileName = fileName,
@@ -1667,6 +1838,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
         activeTabId = tabId
         isContainerVisible = !isHomePage
+        updateSecureWindowFlags()
         val container = getOrCreateTabContainer()
         container.visibility = if (isHomePage) View.GONE else View.VISIBLE
 
@@ -1726,6 +1898,7 @@ class MainActivity : FlutterFragmentActivity() {
         tabTitles.remove(tabId)
         tabProgress.remove(tabId)
         tabPreviews.remove(tabId)
+        tabBridgeTokens.remove(tabId)
         isolatedIncognitoTabs.remove(tabId)
         incognitoTabIds.remove(tabId)
         desktopModeTabs.remove(tabId)
@@ -1741,13 +1914,22 @@ class MainActivity : FlutterFragmentActivity() {
             removed.destroy()
         }
         if (tabId.startsWith("incognito_")) clearIncognitoData()
+        updateSecureWindowFlags()
     }
 
     private fun clearIncognitoData() {
         if (incognitoTabIds.isEmpty()) {
             if (supportsWebViewProfiles()) {
                 try {
-                    androidx.webkit.ProfileStore.getInstance().deleteProfile(INCOGNITO_PROFILE_NAME)
+                    val store = androidx.webkit.ProfileStore.getInstance()
+                    runCatching {
+                        store.getProfile(INCOGNITO_PROFILE_NAME)?.let { profile ->
+                            profile.cookieManager.removeAllCookies(null)
+                            profile.cookieManager.flush()
+                            profile.webStorage.deleteAllData()
+                        }
+                    }
+                    store.deleteProfile(INCOGNITO_PROFILE_NAME)
                 } catch (_: Exception) {
                 }
             } else {
@@ -1764,6 +1946,7 @@ class MainActivity : FlutterFragmentActivity() {
         tabTitles.clear()
         tabProgress.clear()
         tabPreviews.clear()
+        tabBridgeTokens.clear()
         isolatedIncognitoTabs.clear()
         incognitoTabIds.clear()
         desktopModeTabs.clear()
@@ -1776,6 +1959,7 @@ class MainActivity : FlutterFragmentActivity() {
             wv.destroy()
         }
         if (hadIncognito) clearIncognitoData()
+        updateSecureWindowFlags()
     }
 
     private fun getOrCreateTabWebView(tabId: String): WebView {
@@ -1785,6 +1969,7 @@ class MainActivity : FlutterFragmentActivity() {
         while (tabWebViews.size >= 5) {
             val eldestKey = tabWebViews.entries.firstOrNull { it.key != tabId }?.key ?: break
             val victim = tabWebViews.remove(eldestKey)
+            tabBridgeTokens.remove(eldestKey)
             if (victim != null) {
                 (victim.parent as? android.view.ViewGroup)?.removeView(victim)
                 if (eldestKey.startsWith("incognito_")) {
@@ -1797,6 +1982,8 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
+        val bridgeToken = newBridgeToken()
+        tabBridgeTokens[tabId] = bridgeToken
         val webView = WebView(this).apply {
             if (tabId.startsWith("incognito_")) {
                 check(supportsWebViewProfiles()) { "Private WebView profiles unavailable" }
@@ -1805,6 +1992,14 @@ class MainActivity : FlutterFragmentActivity() {
             }
             setBackgroundColor(0xFF0A0B0E.toInt())
             malwareShield.hardenWebView(this)
+            if (tabId.startsWith("incognito_")) {
+                runCatching {
+                    androidx.webkit.ProfileStore.getInstance()
+                        .getProfile(INCOGNITO_PROFILE_NAME)
+                        ?.cookieManager
+                        ?.setAcceptThirdPartyCookies(this, false)
+                }
+            }
             if (tabId in desktopModeTabs) {
                 settings.userAgentString = HARDENED_DESKTOP_UA
                 settings.useWideViewPort = true
@@ -1835,6 +2030,7 @@ class MainActivity : FlutterFragmentActivity() {
                 object {
                     @JavascriptInterface
                     fun onRealVideoPlayback(
+                        token: String,
                         srcUrl: String,
                         title: String,
                         durationSec: Double,
@@ -1845,7 +2041,7 @@ class MainActivity : FlutterFragmentActivity() {
                         isMuted: Boolean,
                         playbackRate: Double
                     ) {
-                        if (tabId != activeTabId) return
+                        if (!isValidBridgeToken(tabId, token) || tabId != activeTabId) return
                         val lower = srcUrl.trim().lowercase()
                         if (lower.startsWith("file:") || lower.startsWith("content:") || lower.startsWith("javascript:")) return
                         mediaSniffer.onRealVideoPlaybackStarted(
@@ -1862,34 +2058,36 @@ class MainActivity : FlutterFragmentActivity() {
                     }
 
                     @JavascriptInterface
-                    fun onMainVideoCleared() {
-                        if (tabId != activeTabId) return
+                    fun onMainVideoCleared(token: String) {
+                        if (!isValidBridgeToken(tabId, token) || tabId != activeTabId) return
                         mediaSniffer.onMainVideoCleared()
                     }
 
                     @JavascriptInterface
-                    fun onCinemaAutoExited() {
+                    fun onCinemaAutoExited(token: String) {
+                        if (!isValidBridgeToken(tabId, token) || tabId != activeTabId) return
                         cinemaModeActive = false
                     }
 
                     @JavascriptInterface
-                    fun onSiteRequestedCinemaMode() {
+                    fun onSiteRequestedCinemaMode(token: String) {
+                        if (!isValidBridgeToken(tabId, token) || tabId != activeTabId) return
                         runOnUiThread {
                             triggerSiteCinemaModeNative(tabId)
                         }
                     }
 
                     @JavascriptInterface
-                    fun onNetworkMediaCandidate(url: String) {
-                        if (tabId != activeTabId) return
+                    fun onNetworkMediaCandidate(token: String, url: String) {
+                        if (!isValidBridgeToken(tabId, token) || tabId != activeTabId) return
                         val lower = url.trim().lowercase()
                         if (lower.startsWith("file:") || lower.startsWith("content:") || lower.startsWith("javascript:")) return
                         mediaSniffer.inspectNetworkStream(url, null, tabUrls[tabId] ?: "")
                     }
 
                     @JavascriptInterface
-                    fun onExplicitPlayerSource(url: String, label: String?, qualityHint: String?) {
-                        if (tabId != activeTabId) return
+                    fun onExplicitPlayerSource(token: String, url: String, label: String?, qualityHint: String?) {
+                        if (!isValidBridgeToken(tabId, token) || tabId != activeTabId) return
                         val lower = url.trim().lowercase()
                         if (lower.startsWith("file:") || lower.startsWith("content:") || lower.startsWith("javascript:")) return
                         mediaSniffer.registerExplicitPlayerSource(url, label, qualityHint)
@@ -1897,12 +2095,14 @@ class MainActivity : FlutterFragmentActivity() {
 
                     @JavascriptInterface
                     fun onWebViewDownloadChunk(
+                        token: String,
                         taskId: String,
                         b64: String?,
                         isLast: Boolean,
                         totalBytes: Long,
                         errorMsg: String?
                     ) {
+                        if (!isValidBridgeToken(tabId, token)) return
                         downloadManager.handleWebViewDownloadChunk(
                             taskId = taskId,
                             base64Chunk = b64,
@@ -1914,8 +2114,8 @@ class MainActivity : FlutterFragmentActivity() {
                     }
 
                     @JavascriptInterface
-                    fun onCardLongPress(payloadJson: String) {
-                        if (tabId != activeTabId) return
+                    fun onCardLongPress(token: String, payloadJson: String) {
+                        if (!isValidBridgeToken(tabId, token) || tabId != activeTabId) return
                         try {
                             val obj = org.json.JSONObject(payloadJson)
                             val rawUrl = obj.optString("url", "")
@@ -1985,6 +2185,7 @@ class MainActivity : FlutterFragmentActivity() {
                         "$titleBase.bin"
                     }
                 val hdrs = HashMap(mediaSniffer.getHeadersForUrl(url))
+                if (tabId.startsWith("incognito_")) hdrs["X-Aether-Private-Session"] = "true"
                 if (!userAgent.isNullOrBlank()) hdrs["User-Agent"] = userAgent
                 val (msg, isWarn) = downloadManager.enqueueDirectFileDownload(
                     url = url,
@@ -1993,7 +2194,7 @@ class MainActivity : FlutterFragmentActivity() {
                     localProxyPort = dpiProxyServer.listenPort,
                     refererUrl = curPage,
                     extraHeaders = hdrs,
-                    saveToVault = localStore.isDownloadToVaultByDefault(),
+                    saveToVault = tabId.startsWith("incognito_") || localStore.isDownloadToVaultByDefault(),
                     originTabId = tabId
                 )
                 val isTr = localStore.isTurkish()
@@ -2033,6 +2234,57 @@ class MainActivity : FlutterFragmentActivity() {
                         forceExitCinemaUi()
                     }
                 }
+
+                override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                    request?.deny()
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: android.webkit.GeolocationPermissions.Callback?
+                ) {
+                    callback?.invoke(origin, false, false)
+                }
+
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?
+                ): Boolean {
+                    if (tabId != activeTabId) {
+                        result?.cancel()
+                        return true
+                    }
+                    return super.onJsAlert(view, url, message, result)
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?
+                ): Boolean {
+                    if (tabId != activeTabId) {
+                        result?.cancel()
+                        return true
+                    }
+                    return super.onJsConfirm(view, url, message, result)
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: android.webkit.JsPromptResult?
+                ): Boolean {
+                    if (tabId != activeTabId) {
+                        result?.cancel()
+                        return true
+                    }
+                    return super.onJsPrompt(view, url, message, defaultValue, result)
+                }
             }
 
             webViewClient = object : WebViewClient() {
@@ -2042,6 +2294,10 @@ class MainActivity : FlutterFragmentActivity() {
                 ): Boolean {
                     val targetUrl = request?.url?.toString() ?: return false
                     if (targetUrl.startsWith("https://") || targetUrl.startsWith("http://")) {
+                        val targetHost = request.url?.host ?: ""
+                        if (malwareShield.isBlockedLocalOrPrivateHost(targetHost)) {
+                            return true
+                        }
                         val prevUrl = tabUrls[tabId] ?: ""
                         if (tabId == activeTabId && mediaSniffer.shouldClearForUrlChange(prevUrl, targetUrl)) {
                             mediaSniffer.clearForNewPage()
@@ -2063,7 +2319,7 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                         tabUrls[tabId] = url
                     }
-                    view?.evaluateJavascript(malwareShield.getPrivacyInjectionScript(), null)
+                    view?.evaluateJavascript(malwareShield.getPrivacyInjectionScript(bridgeToken), null)
                 }
 
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -2078,7 +2334,7 @@ class MainActivity : FlutterFragmentActivity() {
                             }
                         }
                         tabUrls[tabId] = url
-                        view?.evaluateJavascript(mediaSniffer.getDomVideoSnifferScript(), null)
+                        view?.evaluateJavascript(mediaSniffer.getDomVideoSnifferScript(bridgeToken), null)
                     }
                 }
 
@@ -2093,7 +2349,7 @@ class MainActivity : FlutterFragmentActivity() {
                         localStore.recordDomainVisit(url, domTitle ?: (tabTitles[tabId] ?: ""))
                     }
                     tabProgress[tabId] = 100
-                    view?.evaluateJavascript(mediaSniffer.getDomVideoSnifferScript(), null)
+                    view?.evaluateJavascript(mediaSniffer.getDomVideoSnifferScript(bridgeToken), null)
                     captureTabSnapshot(tabId, view)
                     view?.postDelayed({
                         if (tabWebViews[tabId] === view) {
@@ -2137,6 +2393,7 @@ class MainActivity : FlutterFragmentActivity() {
                 ): Boolean {
                     runOnUiThread {
                         val stored = tabWebViews.remove(tabId)
+                        tabBridgeTokens.remove(tabId)
                         (stored?.parent as? android.view.ViewGroup)?.removeView(stored)
                         runCatching { stored?.destroy() }
                         val savedUrl = tabUrls[tabId] ?: ""
@@ -2172,18 +2429,22 @@ class MainActivity : FlutterFragmentActivity() {
             }
             wv.onResume()
             wv.resumeTimers()
+            val ownerTabId = tabWebViews.entries.firstOrNull { it.value === wv }?.key
+                ?: originTabId.ifBlank { activeTabId }
+            val bridgeTok = org.json.JSONObject.quote(tabBridgeTokens[ownerTabId] ?: "")
             val safeTask = org.json.JSONObject.quote(taskId)
             val safeUrl = org.json.JSONObject.quote(targetUrl)
             val isTr = localStore.isTurkish()
             val script = """
                 (async function(){
+                  const __aetherTok = $bridgeTok;
                   const tid = $safeTask;
                   const target = $safeUrl;
                   const desiredH = $desiredHeight;
                   const isTr = $isTr;
                   function bridgeErr(msg) {
                     if (window.AetherMediaBridge && window.AetherMediaBridge.onWebViewDownloadChunk) {
-                      window.AetherMediaBridge.onWebViewDownloadChunk(tid, '', true, 0, msg);
+                      window.AetherMediaBridge.onWebViewDownloadChunk(__aetherTok, tid, '', true, 0, msg);
                     }
                   }
                   function u8ToB64(u8){
@@ -2198,7 +2459,21 @@ class MainActivity : FlutterFragmentActivity() {
                     const ctrl = new AbortController();
                     const timer = setTimeout(function(){ try { ctrl.abort(); } catch(_) {} }, 15000);
                     try {
-                      return await fetch(u, { credentials: creds, signal: ctrl.signal });
+                      const parsed = new URL(u, location.href);
+                      if (parsed.protocol === 'blob:' && parsed.origin === location.origin) {
+                        return await fetch(parsed.href, { credentials: creds, signal: ctrl.signal, redirect: 'error' });
+                      }
+                      if (!['http:', 'https:'].includes(parsed.protocol) ||
+                          parsed.hostname === 'localhost' || parsed.hostname.endsWith('.local') ||
+                          parsed.hostname === '::1' || parsed.hostname === '[::1]' ||
+                          /^(?:127|10|0)\./.test(parsed.hostname) ||
+                          /^169\.254\./.test(parsed.hostname) ||
+                          /^192\.168\./.test(parsed.hostname) ||
+                          /^172\.(?:1[6-9]|2\d|3[01])\./.test(parsed.hostname) ||
+                          /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(parsed.hostname)) {
+                        throw new Error('Blocked network address');
+                      }
+                      return await fetch(parsed.href, { credentials: creds, signal: ctrl.signal, redirect: 'error' });
                     } finally {
                       clearTimeout(timer);
                     }
@@ -2327,11 +2602,11 @@ class MainActivity : FlutterFragmentActivity() {
                         while (acc.length >= FLUSH_SIZE) {
                           const slice = acc.subarray(0, FLUSH_SIZE);
                           acc = acc.subarray(FLUSH_SIZE);
-                          window.AetherMediaBridge.onWebViewDownloadChunk(tid, u8ToB64(slice), false, estTotal, '');
+                          window.AetherMediaBridge.onWebViewDownloadChunk(__aetherTok, tid, u8ToB64(slice), false, estTotal, '');
                         }
                       }
                     }
-                    window.AetherMediaBridge.onWebViewDownloadChunk(tid, acc.length ? u8ToB64(acc) : '', true, estTotal, '');
+                    window.AetherMediaBridge.onWebViewDownloadChunk(__aetherTok, tid, acc.length ? u8ToB64(acc) : '', true, estTotal, '');
                   }
                   async function downloadWithResp(resp, activeUrl) {
                     const ct = (resp.headers.get('content-type') || '').toLowerCase();
@@ -2379,10 +2654,10 @@ class MainActivity : FlutterFragmentActivity() {
                         while (acc.length >= FLUSH_SIZE) {
                           const slice = acc.subarray(0, FLUSH_SIZE);
                           acc = acc.subarray(FLUSH_SIZE);
-                          window.AetherMediaBridge.onWebViewDownloadChunk(tid, u8ToB64(slice), false, total, '');
+                          window.AetherMediaBridge.onWebViewDownloadChunk(__aetherTok, tid, u8ToB64(slice), false, total, '');
                         }
                       }
-                      window.AetherMediaBridge.onWebViewDownloadChunk(tid, acc.length ? u8ToB64(acc) : '', true, total, '');
+                      window.AetherMediaBridge.onWebViewDownloadChunk(__aetherTok, tid, acc.length ? u8ToB64(acc) : '', true, total, '');
                     } else {
                       const buf = await resp.arrayBuffer();
                       const u8 = new Uint8Array(buf);
@@ -2397,7 +2672,7 @@ class MainActivity : FlutterFragmentActivity() {
                       for (let off = 0; off < u8.length; off += FLUSH_SIZE) {
                         const slice = u8.subarray(off, Math.min(off + FLUSH_SIZE, u8.length));
                         const isLast = (off + FLUSH_SIZE >= u8.length);
-                        window.AetherMediaBridge.onWebViewDownloadChunk(tid, u8ToB64(slice), isLast, u8.length, '');
+                        window.AetherMediaBridge.onWebViewDownloadChunk(__aetherTok, tid, u8ToB64(slice), isLast, u8.length, '');
                       }
                       if (u8.length === 0) {
                         bridgeErr(isTr ? 'Boş yanıt' : 'Empty response');
@@ -2547,21 +2822,7 @@ class MainActivity : FlutterFragmentActivity() {
             }
             startActivity(intent)
         } catch (_: Exception) {
-            try {
-                val uri = if (uriStr.startsWith("content://")) {
-                    android.net.Uri.parse(uriStr)
-                } else {
-                    android.net.Uri.fromFile(java.io.File(uriStr))
-                }
-                val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "video/*")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(fallbackIntent)
-            } catch (_: Exception) {
-                openDownloadsFolder()
-            }
+            openDownloadsFolder()
         }
     }
 
@@ -2605,9 +2866,7 @@ class MainActivity : FlutterFragmentActivity() {
         if (::vaultManager.isInitialized && vaultManager.isPasswordEnabled() && vaultSessionUnlocked && !isBiometricPromptShowing) {
             val timeoutSec = vaultManager.getAutoLockSeconds()
             if (timeoutSec == 0) {
-                vaultSessionUnlocked = false
-                vaultManager.clearPreviewCache()
-                vaultBackgroundedAtMs = 0L
+                lockVaultSession()
             } else if (timeoutSec > 0) {
                 vaultBackgroundedAtMs = System.currentTimeMillis()
             }
@@ -2618,6 +2877,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onResume() {
         super.onResume()
         checkAutoLockTimeoutOnForeground()
+        updateSecureWindowFlags()
         if (localVideoPlayer == null) {
             vaultManager.clearPreviewCache()
         }
@@ -2639,7 +2899,11 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onDestroy() {
         localVideoPlayer?.releasePlayer()
         localVideoPlayer = null
-        vaultManager.clearPreviewCache()
+        vaultExecutor.shutdownNow()
+        if (::vaultManager.isInitialized) {
+            vaultManager.lockVault()
+            vaultManager.clearAllTempCaches()
+        }
         try {
             unregisterReceiver(tunnelStateReceiver)
         } catch (_: Exception) {

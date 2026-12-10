@@ -24,7 +24,7 @@
     <application
         android:label="Aether"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/aether_launcher"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -62,7 +62,7 @@
             android:name=".VaultShareActivity"
             android:targetActivity=".MainActivity"
             android:label="Aether Secret Vault"
-            android:icon="@mipmap/ic_launcher"
+            android:icon="@mipmap/aether_launcher"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

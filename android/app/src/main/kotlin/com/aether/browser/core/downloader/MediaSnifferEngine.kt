@@ -1008,14 +1008,16 @@ class MediaSnifferEngine {
 
     fun getHeadersForUrl(url: String): Map<String, String> {
         val merged = HashMap<String, String>()
-        merged.putAll(lastCapturedHeaders)
+        merged.putAll(lastCapturedHeaders.filterKeys { !it.equals("Authorization", true) })
         val hostLower = try {
             URI(url).host?.lowercase() ?: ""
         } catch (_: Exception) {
             ""
         }
         if (hostLower.isNotBlank()) {
-            headersByHost[hostLower]?.let { merged.putAll(it) }
+            headersByHost[hostLower]?.let { headers ->
+                merged.putAll(headers.filterKeys { !it.equals("Authorization", true) })
+            }
         }
         headersByUrl[url]?.let { merged.putAll(it) }
         return merged
@@ -1024,13 +1026,10 @@ class MediaSnifferEngine {
     private fun openConnection(urlStr: String, useProxy: Boolean = true): HttpURLConnection {
         val url = URL(urlStr)
         val port = if (useProxy) localProxyPort else 0
-        val conn = if (port > 0) {
-            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
-            url.openConnection(proxy) as HttpURLConnection
-        } else {
-            url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
-        }
-        conn.instanceFollowRedirects = true
+        if (port <= 0) throw java.io.IOException("Media probe proxy unavailable")
+        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
+        val conn = url.openConnection(proxy) as HttpURLConnection
+        conn.instanceFollowRedirects = false
         val urlHeaders = getHeadersForUrl(urlStr)
         conn.setRequestProperty(
             "User-Agent",
@@ -1041,19 +1040,18 @@ class MediaSnifferEngine {
         conn.setRequestProperty("Accept-Encoding", "identity")
         val ref = urlHeaders["Referer"] ?: currentPageUrl
         if (ref.isNotBlank()) {
-            conn.setRequestProperty("Referer", ref)
+            val origin = try {
+                val uri = URI(ref)
+                if (uri.host != null && uri.scheme in listOf("http", "https") &&
+                    !(uri.scheme == "https" && url.protocol == "http")) {
+                    URI(uri.scheme, null, uri.host, uri.port, "/", null, null).toString()
+                } else ""
+            } catch (_: Exception) { "" }
+            if (origin.isNotEmpty()) conn.setRequestProperty("Referer", origin)
         }
         val origin = urlHeaders["Origin"]
         if (!origin.isNullOrBlank()) {
             conn.setRequestProperty("Origin", origin)
-        }
-        try {
-            val cookie = android.webkit.CookieManager.getInstance().getCookie(urlStr)
-                ?: if (ref.isNotBlank()) android.webkit.CookieManager.getInstance().getCookie(ref) else null
-            if (!cookie.isNullOrBlank()) {
-                conn.setRequestProperty("Cookie", cookie)
-            }
-        } catch (_: Exception) {
         }
         return conn
     }
@@ -1137,8 +1135,11 @@ class MediaSnifferEngine {
     /**
      * Precision DOM Video Detector + XHR/Fetch Manifest Hook + Safe Cinema Mode Engine.
      */
-    fun getDomVideoSnifferScript(): String = """
+    fun getDomVideoSnifferScript(bridgeToken: String = ""): String {
+        val quotedToken = org.json.JSONObject.quote(bridgeToken)
+        return """
         (function() {
+            const __aetherBridgeTok = $quotedToken;
             if (window.__aetherMediaEngineV3Installed) return;
             window.__aetherMediaEngineV3Installed = true;
 
@@ -1171,7 +1172,7 @@ class MediaSnifferEngine {
                         for (let i = 0; i < list.length; i++) {
                             const entry = list[i];
                             if (entry && typeof entry.videoUrl === 'string' && entry.videoUrl.indexOf('http') === 0) {
-                                bridge.onExplicitPlayerSource(entry.videoUrl, entry.format || 'mp4', String(entry.quality || '720'));
+                                bridge.onExplicitPlayerSource(__aetherBridgeTok, entry.videoUrl, entry.format || 'mp4', String(entry.quality || '720'));
                             }
                         }
                     }).catch(function(){});
@@ -1184,13 +1185,13 @@ class MediaSnifferEngine {
                     if (!bridge || !bridge.onExplicitPlayerSource) return;
                     if (window.html5player) {
                         if (typeof window.html5player.url_hls === 'string') {
-                            bridge.onExplicitPlayerSource(window.html5player.url_hls, 'HLS Master', 'HLS');
+                            bridge.onExplicitPlayerSource(__aetherBridgeTok, window.html5player.url_hls, 'HLS Master', 'HLS');
                         }
                         if (typeof window.html5player.url_high === 'string') {
-                            bridge.onExplicitPlayerSource(window.html5player.url_high, 'Yüksek Kalite MP4', 'high');
+                            bridge.onExplicitPlayerSource(__aetherBridgeTok, window.html5player.url_high, 'Yüksek Kalite MP4', 'high');
                         }
                         if (typeof window.html5player.url_low === 'string') {
-                            bridge.onExplicitPlayerSource(window.html5player.url_low, 'Standart MP4', 'low');
+                            bridge.onExplicitPlayerSource(__aetherBridgeTok, window.html5player.url_low, 'Standart MP4', 'low');
                         }
                     }
                     const keys = Object.keys(window);
@@ -1206,7 +1207,7 @@ class MediaSnifferEngine {
                                     if (!isDirectOrHls && (d.videoUrl.indexOf('/media/') !== -1 || d.videoUrl.indexOf('get_media') !== -1 || d.remote === true)) {
                                         resolveJsonMediaEndpoint(d.videoUrl);
                                     } else {
-                                        bridge.onExplicitPlayerSource(d.videoUrl, d.format || 'Video', String(d.quality || ''));
+                                        bridge.onExplicitPlayerSource(__aetherBridgeTok, d.videoUrl, d.format || 'Video', String(d.quality || ''));
                                     }
                                 }
                             }
@@ -1219,7 +1220,7 @@ class MediaSnifferEngine {
                                 for (let s = 0; s < pl[0].sources.length; s++) {
                                     const srcObj = pl[0].sources[s];
                                     if (srcObj && typeof srcObj.file === 'string') {
-                                        bridge.onExplicitPlayerSource(srcObj.file, srcObj.label || 'JW', srcObj.label || '');
+                                        bridge.onExplicitPlayerSource(__aetherBridgeTok, srcObj.file, srcObj.label || 'JW', srcObj.label || '');
                                     }
                                 }
                             }
@@ -1232,7 +1233,7 @@ class MediaSnifferEngine {
                                 const p = window.videojs.players[pKeys[k]];
                                 const src = p && typeof p.currentSrc === 'function' ? p.currentSrc() : '';
                                 if (typeof src === 'string' && src.indexOf('http') === 0) {
-                                    bridge.onExplicitPlayerSource(src, 'VideoJS', '720');
+                                    bridge.onExplicitPlayerSource(__aetherBridgeTok, src, 'VideoJS', '720');
                                 }
                             }
                         } catch (_) {}
@@ -1241,14 +1242,14 @@ class MediaSnifferEngine {
                     for (let i = 0; i < vidNodes.length; i++) {
                         const s = vidNodes[i].currentSrc || vidNodes[i].getAttribute('src') || '';
                         if (typeof s === 'string' && s.indexOf('http') === 0) {
-                            bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(s);
+                            bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(__aetherBridgeTok, s);
                         }
                     }
                     const ogNodes = document.querySelectorAll('meta[property="og:video"], meta[property="og:video:secure_url"], meta[property="og:video:url"]');
                     for (let i = 0; i < ogNodes.length; i++) {
                         const content = ogNodes[i].getAttribute('content') || '';
                         if (content.indexOf('http') === 0) {
-                            bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(content);
+                            bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(__aetherBridgeTok, content);
                         }
                     }
                     const ldNodes = document.querySelectorAll('script[type="application/ld+json"]');
@@ -1260,7 +1261,7 @@ class MediaSnifferEngine {
                                 const cu = items[m] && (items[m].contentUrl || items[m].embedUrl);
                                 if (typeof cu === 'string' && cu.indexOf('http') === 0 &&
                                     (cu.indexOf('.mp4') !== -1 || cu.indexOf('.m3u8') !== -1 || cu.indexOf('.webm') !== -1)) {
-                                    bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(cu);
+                                    bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(__aetherBridgeTok, cu);
                                 }
                             }
                         } catch (_) {}
@@ -1274,7 +1275,7 @@ class MediaSnifferEngine {
                                 if (low.indexOf('.m3u8') !== -1 || low.indexOf('.mp4') !== -1 ||
                                     low.indexOf('.webm') !== -1 || low.indexOf('/hls/') !== -1 ||
                                     low.indexOf('videoplayback') !== -1 || low.indexOf('mime=video') !== -1) {
-                                    bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(rName);
+                                    bridge.onNetworkMediaCandidate && bridge.onNetworkMediaCandidate(__aetherBridgeTok, rName);
                                 }
                             }
                         }
@@ -1314,7 +1315,7 @@ class MediaSnifferEngine {
                             }
                             if (window.__aetherEnterCinemaMode) window.__aetherEnterCinemaMode();
                             if (window.AetherMediaBridge && window.AetherMediaBridge.onSiteRequestedCinemaMode) {
-                                window.AetherMediaBridge.onSiteRequestedCinemaMode();
+                                window.AetherMediaBridge.onSiteRequestedCinemaMode(__aetherBridgeTok);
                             }
                         } catch (err) {}
                         return Promise.resolve();
@@ -1396,7 +1397,7 @@ class MediaSnifferEngine {
                             }
                         }
                         if (window.AetherMediaBridge && window.AetherMediaBridge.onNetworkMediaCandidate) {
-                            window.AetherMediaBridge.onNetworkMediaCandidate(abs);
+                            window.AetherMediaBridge.onNetworkMediaCandidate(__aetherBridgeTok, abs);
                         }
                     }
                 } catch (e) {}
@@ -1600,7 +1601,7 @@ class MediaSnifferEngine {
             function reportVideoState(v) {
                 if (!v) {
                     if (!window.__aetherCinemaActive && window.AetherMediaBridge && window.AetherMediaBridge.onMainVideoCleared) {
-                        window.AetherMediaBridge.onMainVideoCleared();
+                        window.AetherMediaBridge.onMainVideoCleared(__aetherBridgeTok);
                     }
                     return;
                 }
@@ -1618,7 +1619,7 @@ class MediaSnifferEngine {
 
                 if (window.AetherMediaBridge && window.AetherMediaBridge.onRealVideoPlayback) {
                     window.AetherMediaBridge.onRealVideoPlayback(
-                        src, title, durationSec, width, height, currentTimeSec, isPaused, isMuted, rate
+                        __aetherBridgeTok, src, title, durationSec, width, height, currentTimeSec, isPaused, isMuted, rate
                     );
                 }
             }
@@ -1652,7 +1653,7 @@ class MediaSnifferEngine {
                         if (!fv || !document.body.contains(fv) || fv.ended || urlChanged) {
                             window.__aetherExitCinemaMode();
                             if (window.AetherMediaBridge && window.AetherMediaBridge.onCinemaAutoExited) {
-                                window.AetherMediaBridge.onCinemaAutoExited();
+                                window.AetherMediaBridge.onCinemaAutoExited(__aetherBridgeTok);
                             }
                             return;
                         }
@@ -1664,7 +1665,7 @@ class MediaSnifferEngine {
                         if (!fv || !document.body.contains(fv) || fv.ended || isInsideAdOrPlayingAd(fv)) {
                             window.__aetherFocusedVideo = null;
                             if (window.AetherMediaBridge && window.AetherMediaBridge.onMainVideoCleared) {
-                                window.AetherMediaBridge.onMainVideoCleared();
+                                window.AetherMediaBridge.onMainVideoCleared(__aetherBridgeTok);
                             }
                         }
                     }
@@ -1675,7 +1676,7 @@ class MediaSnifferEngine {
                 if (window.__aetherCinemaActive) {
                     window.__aetherExitCinemaMode();
                     if (window.AetherMediaBridge && window.AetherMediaBridge.onCinemaAutoExited) {
-                        window.AetherMediaBridge.onCinemaAutoExited();
+                        window.AetherMediaBridge.onCinemaAutoExited(__aetherBridgeTok);
                     }
                 }
             });
@@ -1790,4 +1791,5 @@ class MediaSnifferEngine {
             };
         })();
     """.trimIndent()
+    }
 }

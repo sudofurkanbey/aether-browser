@@ -85,6 +85,10 @@ class AetherVpnTileService : TileService() {
             try {
                 val widgetIntent = Intent(this, AetherVpnWidgetProvider::class.java).apply {
                     action = AetherVpnWidgetProvider.ACTION_WIDGET_TOGGLE
+                    putExtra(
+                        AetherVpnWidgetProvider.EXTRA_WIDGET_TOKEN,
+                        AetherVpnWidgetProvider.getOrCreateWidgetToken(this@AetherVpnTileService)
+                    )
                 }
                 sendBroadcast(widgetIntent)
             } catch (_: Exception) {

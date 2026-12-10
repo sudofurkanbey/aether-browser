@@ -2049,56 +2049,104 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
 
     setState(() {
       _tabs.removeAt(index);
-      if (_activeTabIndex >= _tabs.length) {
-        _activeTabIndex = _tabs.length - 1;
-      } else if (_activeTabIndex > index) {
-        _activeTabIndex--;
-      }
-      final cur = _tabs[_activeTabIndex];
-      _desktopMode = _desktopTabIds.contains(cur.id);
-      _readerMode = _readerTabIds.contains(cur.id);
-      cur.lastAccessedMs = DateTime.now().millisecondsSinceEpoch;
-      _isHomePage = cur.isHomePage || cur.url.isEmpty;
-      _lastKnownServerUrl = _isHomePage ? '' : cur.url;
-      _dismissedMediaForCurrentPage = false;
-      _urlController.text = _isHomePage ? '' : cur.url;
-      _suggestions = [];
+      _syncActiveTabAfterListChange(index);
     });
     _activateNativeTab(_tabs[_activeTabIndex]);
     _syncNativeWebViewVisibility();
     _persistTabsState();
   }
 
-  void _closeAllTabs() {
+  void _syncActiveTabAfterListChange(int? removedIndex) {
+    if (_tabs.isEmpty) {
+      _tabs = [
+        BrowserTab(
+          id: 'tab_${DateTime.now().millisecondsSinceEpoch}',
+          url: '',
+          title: tr('New Tab', 'Yeni Sekme'),
+          isHomePage: true,
+        ),
+      ];
+      _activeTabIndex = 0;
+    } else if (_activeTabIndex >= _tabs.length) {
+      _activeTabIndex = _tabs.length - 1;
+    } else if (removedIndex != null && _activeTabIndex > removedIndex) {
+      _activeTabIndex--;
+    }
+    final cur = _tabs[_activeTabIndex];
+    _desktopMode = _desktopTabIds.contains(cur.id);
+    _readerMode = _readerTabIds.contains(cur.id);
+    cur.lastAccessedMs = DateTime.now().millisecondsSinceEpoch;
+    _isHomePage = cur.isHomePage || cur.url.isEmpty;
+    _lastKnownServerUrl = _isHomePage ? '' : cur.url;
+    _dismissedMediaForCurrentPage = false;
+    _urlController.text = _isHomePage ? '' : cur.url;
+    _suggestions = [];
+  }
+
+  void _closeTabGroup({required bool incognitoOnly}) {
     if (_isFindBarOpen) {
       _closeFindBar();
     }
-    _engineChannel.invokeMethod('closeAllTabs');
-    _tabPreviews.clear();
-    _desktopTabIds.clear();
-    _readerTabIds.clear();
-    final fresh = BrowserTab(
-      id: 'tab_${DateTime.now().millisecondsSinceEpoch}',
-      url: '',
-      title: tr('New Tab', 'Yeni Sekme'),
-      isHomePage: true,
-    );
+    final matching = _tabs
+        .where((t) => incognitoOnly == t.id.startsWith('incognito_'))
+        .toList();
+    if (matching.isEmpty) return;
+
+    final prevActiveId = _tabs[_activeTabIndex].id;
+    final activeWasRemoved = matching.any((t) => t.id == prevActiveId);
+    for (final t in matching) {
+      _tabPreviews.remove(t.id);
+      _desktopTabIds.remove(t.id);
+      _readerTabIds.remove(t.id);
+      _engineChannel.invokeMethod('closeTab', {'tabId': t.id});
+    }
+
+    final remaining = _tabs
+        .where((t) => incognitoOnly != t.id.startsWith('incognito_'))
+        .toList();
+    final freshNormal = !incognitoOnly
+        ? BrowserTab(
+            id: 'tab_${DateTime.now().millisecondsSinceEpoch}',
+            url: '',
+            title: tr('New Tab', 'Yeni Sekme'),
+            isHomePage: true,
+          )
+        : null;
+
     setState(() {
-      _tabs = [fresh];
-      _activeTabIndex = 0;
-      _desktopMode = false;
-      _readerMode = false;
-      _isHomePage = true;
-      _lastKnownServerUrl = '';
-      _dismissedMediaForCurrentPage = false;
-      _urlController.clear();
-      _isTabsScreenOpen = false;
-      _suggestions = [];
+      _tabs = remaining;
+      if (freshNormal != null) {
+        _tabs.insert(0, freshNormal);
+      }
+      if (!activeWasRemoved) {
+        final keptIdx = _tabs.indexWhere((t) => t.id == prevActiveId);
+        _activeTabIndex = keptIdx >= 0 ? keptIdx : 0;
+      } else {
+        _activeTabIndex = 0;
+      }
+      _syncActiveTabAfterListChange(null);
+      if (!incognitoOnly) {
+        _isTabsScreenOpen = false;
+      }
     });
-    _activateNativeTab(fresh);
+    _activateNativeTab(_tabs[_activeTabIndex]);
     _syncNativeWebViewVisibility();
     _persistTabsState();
+    if (incognitoOnly) {
+      _showCustomToast(
+        tr('Private Tabs Cleared', 'Gizli Sekmeler Kapatıldı'),
+        tr(
+          'Private session data and temporary cookies have been wiped.',
+          'Gizli sekme verileri ve geçici çerezler temizlendi.',
+        ),
+        tone: ToastTone.shieldSuccess,
+      );
+    }
   }
+
+  void _closeAllNormalTabs() => _closeTabGroup(incognitoOnly: false);
+
+  void _closeAllPrivateTabs() => _closeTabGroup(incognitoOnly: true);
 
   void _openTabsScreen() {
     _urlFocusNode.unfocus();
@@ -2236,7 +2284,8 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
           'variantUrl': variantUrl,
           'maxBytesLimit': maxBytesLimit,
           'customLabel': customLabel,
-          'saveToVault': saveToVault ?? _downloadToVaultByDefault,
+          'saveToVault':
+              _isIncognitoTab ? true : (saveToVault ?? _downloadToVaultByDefault),
         },
       );
       await _pollEngineSnapshot();
@@ -2421,7 +2470,8 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
       (opt) => (opt['label'] as String? ?? '').contains('720'),
     );
     if (selectedIdx < 0) selectedIdx = 0;
-    bool saveToVault = _downloadToVaultByDefault;
+    final bool forceVault = _isIncognitoTab;
+    bool saveToVault = forceVault || _downloadToVaultByDefault;
 
     showModalBottomSheet(
       context: context,
@@ -2664,9 +2714,11 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
 
                     // Save Destination Toggle (Normal Downloads vs Encrypted Hidden Vault)
                     AetherPressable(
-                      enableHaptics: true,
-                      onTap: () =>
-                          setSheetState(() => saveToVault = !saveToVault),
+                      enableHaptics: !forceVault,
+                      onTap: forceVault
+                          ? null
+                          : () =>
+                              setSheetState(() => saveToVault = !saveToVault),
                       child: Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 13,
@@ -2687,7 +2739,9 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                         child: Row(
                           children: [
                             Icon(
-                              Icons.lock_outline_rounded,
+                              forceVault
+                                  ? Icons.lock_rounded
+                                  : Icons.lock_outline_rounded,
                               size: 16,
                               color: saveToVault
                                   ? AetherColors.sageProtected
@@ -2696,10 +2750,15 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                             const SizedBox(width: 9),
                             Expanded(
                               child: Text(
-                                tr(
-                                  'Save to Private Vault (hidden from gallery)',
-                                  "Gizli Kasa'ya indir (galeriden gizli)",
-                                ),
+                                forceVault
+                                    ? tr(
+                                        'Private Tab: always encrypted in Vault',
+                                        "Gizli Sekme: her zaman Gizli Kasa'ya şifreli kaydedilir",
+                                      )
+                                    : tr(
+                                        'Save to Private Vault (hidden from gallery)',
+                                        "Gizli Kasa'ya indir (galeriden gizli)",
+                                      ),
                                 style: const TextStyle(
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w600,
@@ -2709,8 +2768,11 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                             ),
                             AetherSwitch(
                               value: saveToVault,
-                              onChanged: (v) =>
-                                  setSheetState(() => saveToVault = v),
+                              onChanged: (v) {
+                                if (!forceVault) {
+                                  setSheetState(() => saveToVault = v);
+                                }
+                              },
                             ),
                           ],
                         ),
@@ -2731,7 +2793,7 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                           maxBytesLimit: 0,
                           customLabel:
                               '$chosenLabel · ${chosenMb.toStringAsFixed(1)} MB',
-                          saveToVault: saveToVault,
+                          saveToVault: forceVault || saveToVault,
                         );
                       },
                       child: Container(
@@ -4452,9 +4514,8 @@ class _AetherBrowserShellState extends State<AetherBrowserShell>
                                   _addNewTab();
                                 },
                                 onNewIncognitoTab: _addNewIncognitoTab,
-                                onCloseAll: () {
-                                  _closeAllTabs();
-                                },
+                                onCloseAll: _closeAllNormalTabs,
+                                onCloseAllPrivate: _closeAllPrivateTabs,
                                 onCloseView: _closeTabsScreen,
                                 onOpenSettings: _openSettingsScreen,
                               )

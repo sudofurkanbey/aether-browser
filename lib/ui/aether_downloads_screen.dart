@@ -93,8 +93,20 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen>
     }
   }
 
+  void _syncSecureScreen(bool enabled) {
+    _engineChannel
+        .invokeMethod('setSecureScreenMode', {'enabled': enabled})
+        .catchError((_) {});
+  }
+
+  void _setCurrentFolder(String? folder) {
+    setState(() => _currentFolder = folder);
+    _syncSecureScreen(folder == 'vault');
+  }
+
   @override
   void dispose() {
+    _syncSecureScreen(false);
     WidgetsBinding.instance.removeObserver(this);
     _refreshTimer?.cancel();
     _toastTimer?.cancel();
@@ -314,7 +326,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen>
 
   void _handleBack() {
     if (_currentFolder != null) {
-      setState(() => _currentFolder = null);
+      _setCurrentFolder(null);
     } else {
       Navigator.of(context).pop();
     }
@@ -935,7 +947,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen>
       canPop: _currentFolder == null,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && _currentFolder != null) {
-          setState(() => _currentFolder = null);
+          _setCurrentFolder(null);
         }
       },
       child: Scaffold(
@@ -1104,7 +1116,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen>
                           isAccent: false,
                           onTap: () {
                             _thumbAttempts.clear();
-                            setState(() => _currentFolder = 'normal');
+                            _setCurrentFolder('normal');
                           },
                         ),
                       ),
@@ -1125,7 +1137,7 @@ class _AetherDownloadsScreenState extends State<AetherDownloadsScreen>
                           onTap: () {
                             _thumbAttempts.clear();
                             _biometricAutoTriggeredForVisit = false;
-                            setState(() => _currentFolder = 'vault');
+                            _setCurrentFolder('vault');
                           },
                         ),
                       ),

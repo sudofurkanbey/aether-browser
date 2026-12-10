@@ -12,6 +12,8 @@ import android.os.Build
 import android.widget.RemoteViews
 import com.aether.browser.MainActivity
 import com.aether.browser.R
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
  * Android Home Screen Widget for One-Tap System-Wide VPN / DPI Toggle.
@@ -21,6 +23,28 @@ class AetherVpnWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val ACTION_WIDGET_TOGGLE = "com.aether.browser.WIDGET_TOGGLE_VPN"
+        const val EXTRA_WIDGET_TOKEN = "com.aether.browser.EXTRA_WIDGET_TOKEN"
+        private const val AUTH_PREFS = "aether_widget_auth_prefs"
+        private const val KEY_TOKEN = "widget_toggle_token"
+
+        fun getOrCreateWidgetToken(context: Context): String {
+            val prefs = context.applicationContext.getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE)
+            val existing = prefs.getString(KEY_TOKEN, null)
+            if (!existing.isNullOrBlank()) return existing
+            val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            val created = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString(KEY_TOKEN, created).apply()
+            return created
+        }
+
+        private fun isValidWidgetToken(context: Context, candidate: String?): Boolean {
+            if (candidate.isNullOrBlank()) return false
+            val expected = getOrCreateWidgetToken(context)
+            return MessageDigest.isEqual(
+                expected.toByteArray(Charsets.UTF_8),
+                candidate.toByteArray(Charsets.UTF_8)
+            )
+        }
 
         fun updateAllWidgets(context: Context) {
             val appWidgetManager = AppWidgetManager.getInstance(context)
@@ -78,6 +102,7 @@ class AetherVpnWidgetProvider : AppWidgetProvider() {
 
             val toggleIntent = Intent(context, AetherVpnWidgetProvider::class.java).apply {
                 action = ACTION_WIDGET_TOGGLE
+                putExtra(EXTRA_WIDGET_TOKEN, getOrCreateWidgetToken(context))
             }
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
@@ -108,6 +133,9 @@ class AetherVpnWidgetProvider : AppWidgetProvider() {
         super.onReceive(context, intent)
 
         if (intent.action == ACTION_WIDGET_TOGGLE) {
+            if (!isValidWidgetToken(context, intent.getStringExtra(EXTRA_WIDGET_TOKEN))) {
+                return
+            }
             val isRunning = AetherTunnelState.isTunnelRunning(context)
 
             if (!isRunning) {
